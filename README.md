@@ -97,6 +97,6 @@ python3 scripts/check_outputs.py dist --min-figures 28
 
 ## License
 
-- Companion code (`minidi/`, `tests/`, `examples/`, `scripts/`) is licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
+- Companion code (`minidi/`, `tests/`, `examples/`, `scripts/`) is licensed under the **MITNC-1.0** (see [`LICENSE`](LICENSE)).
 - Book prose and original diagrams are licensed under **CC BY 4.0**.
 - Quoted DeepInfer source snippets remain under copyright of DeepSeek-AI (Apache License 2.0).
