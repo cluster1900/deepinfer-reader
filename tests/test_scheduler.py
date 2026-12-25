@@ -50,7 +50,7 @@ def test_too_long_prompt_ignored():
 
 
 def test_lcfs_preempts_longest_output_first():
-    """running 按 output_len 降序，块不够时从头部（输出最长）开始抢占 —— 与 scheduler.hpp L622-L644 相同。"""
+    """running 按 output_len 降序，块不够时从头部（输出最长）开始抢占 —— 与 scheduler.hpp L668-L677 相同。"""
     bm = BlockManager(7)                         # 6 个可用块
     sch = Scheduler(bm, max_num_seqs=8)
     seqs = [mk(0, 4, out=4), mk(1, 4, out=0), mk(2, 4, out=8)]  # 长度 8、4、12，正好占满整块
@@ -94,7 +94,7 @@ def test_check_stop_eos_and_max_tokens():
 
 
 def test_append_slot_frees_redundant_blocks_after_draft_rejection():
-    """对应 scheduler.hpp L821-L825：上一步因 draft 预留了第 2 块，draft 被拒且本步不再需要时自动归还。"""
+    """对应 scheduler.hpp L863：上一步因 draft 预留了第 2 块，draft 被拒且本步不再需要时自动归还。"""
     bm = BlockManager(6)
     sch = Scheduler(bm, max_num_seqs=8)
     s = mk(0, 3, out=0, bs=4)

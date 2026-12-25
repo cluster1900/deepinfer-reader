@@ -4,7 +4,7 @@ Before diving headfirst into C++ schedulers or CUDA/TileLang kernels, let us ans
 
 1. **How does DeepInfer fundamentally differ from familiar engines like vLLM and SGLang?**
 2. **What does DeepSeek's real online inference cluster look like, and which slice of it is open-sourced here?**
-3. **Out of 60,000 lines of source code, which 10,000 lines form the core skeleton that drives the engine?**
+3. **Out of roughly 69,000 lines of source code, which 12,000 lines form the core skeleton that drives the engine?**
 
 ---
 
@@ -32,18 +32,18 @@ Consequently, the greatest value of reading DeepInfer is not treating it as a ge
 | **Optimized kernels, model & sampler runtime** | Integrates FlashMLA, DeepGEMM, DeepEP, DeepSelect, and custom TileLang kernels to saturate SM100 / Ascend 950 compute | Ch 7 |
 | **Parallelism: Attention DP / balanced CP, MoE EP + EPLB** | Drops Tensor Parallelism (TP); runs DP or mirror-balanced CP for attention, and EP with EPLB hot-expert replication for MoE to prevent stragglers | Ch 7, 15 |
 | **DSpark (DFlash) & confidence-scheduled verification** | Generates 5 draft tokens in parallel per step and uses Markov + confidence heads to dynamically decide how many drafts each request verifies | Ch 6, 14 |
-| **SWA bounded replay** | Sliding-window layers avoid storing full history KV and instead maintain a fixed-size ring buffer (134 slots), capping long-context memory | Ch 4, 15 |
+| **SWA bounded replay** | Sliding-window layers avoid storing full history KV and instead maintain a fixed-size ring buffer (144 slots on the V4.1 main model), capping long-context memory | Ch 4, 15 |
 | **Asynchronous scheduling (ZOS)** | Overlaps CPU scheduling of step $N+1$ with GPU execution of step $N$, eliminating inter-step bubbles | Ch 5, 13 |
-| **Batch-invariant inference & Deterministic sampling** | Uses fixed-split reduction kernels and per-request Gumbel RNGs so a request produces identical outputs regardless of batch composition (NVIDIA only) | Ch 8 |
+| **Batch-invariant inference & Deterministic sampling** | Uses fixed-split reduction kernels and per-request Gumbel RNGs so a request produces identical outputs regardless of batch composition | Ch 8 |
 | **Structured outputs** | Asynchronously compiles regex / JSON Schema / EBNF grammar automata in background threads and applies vocabulary bitmasks during decoding | Ch 2, 8 |
 
-Target hardware is equally focused: only **NVIDIA SM100 (Blackwell architecture)** and **Huawei Ascend 950 NPU** are supported (`README.md` L33–L36), requiring Linux, GCC ≥ 13, Python 3.12, and CUDA 13 or CANN 9.2.
+Target hardware is equally focused: only **NVIDIA SM100 (Blackwell architecture)** and **Huawei Ascend 950 NPUs with aarch64 hosts** are supported (`README.md` L33–L36), requiring Linux, GCC ≥ 13, Python 3.12, and CUDA ≥ 13.2 or CANN 9.3.
 
 ---
 
 ## 1.3 Production Online System vs. Open-Source Scope
 
-While reading DeepInfer's source code, you will frequently encounter empty hook methods inside `LLMEngine`, such as `init_pd_split()`, `do_save_kvcache()`, and `send_processed_prompts()` (`deepinfer/engine/llm_engine.py` L801–L858). Why do these no-op shells exist?
+While reading DeepInfer's source code, you will frequently encounter empty hook methods inside `LLMEngine`, such as `init_pd_split()`, `do_save_kvcache()`, and `send_processed_prompts()` (`deepinfer/engine/llm_engine.py` L830–L877). Why do these no-op shells exist?
 
 The answer lies in `README.md` L38–L42 and the **Official Q&A**: the full production system is a distributed cluster, and this open-source release strips out three external components that are tightly coupled to DeepSeek's internal infrastructure (such as the 3FS distributed file system, internal RPCs, and global gateways):
 
@@ -90,7 +90,7 @@ Understanding Figure 1-1 unlocks three architectural mysteries in the source cod
 
 DeepInfer's repository is cleanly organized into four major areas: the **C++ Engine Core (`csrc/`)**, the **Python Runtime & Model Layer (`deepinfer/`)**, **Hardware Topology Utilities (`deep_cluster/`)**, and **External High-Performance Kernel Libraries (`vendor/`)**:
 
-```{.mermaid caption="Figure 1-2  DeepInfer Repository Directory Map (commit 5537415)"}
+```{.mermaid caption="Figure 1-2  DeepInfer Repository Directory Map (commit cdd32f0)"}
 flowchart LR
   subgraph Core["1. Engine & Runtime Backbone"]
     csrc["csrc/engine/ (C++ Scheduling Core)<br/>scheduler · block_manager<br/>sequence · zos · mtp_varlen"]
@@ -124,27 +124,25 @@ The six `vendor/` submodules pinned at the current commit and their roles are su
 
 | Submodule | Pinned Commit | Role in DeepInfer |
 | --- | --- | --- |
-| `FlashMLA` | `2e5429f` | High-performance CUDA kernels for Multi-head Latent Attention (MLA) and sparse Top-$k$ attention |
-| `DeepGEMM` / `DeepGEMM-Ascend` | `1fc9c66` / `3a35326` | FP8 / BF16 matrix multiplication and MoE grouped GEMM (dual backends for NVIDIA and Ascend) |
-| `DeepEP` / `DeepEP-Ascend` | `f6aa38f` / `3b25377` | Cross-GPU MoE token dispatch and combine collectives, plus `BucketBuffer` for Context Parallelism (CP) |
-| `DeepSelect` | `bfa4507` | Fast Top-$k$ block selection kernel for sparse attention (DSA / NSA) |
-
-> **Baseline update note (`9bd9cf2`, upstream #157)**: `vendor/DeepEP` moves from `93eb6eb` to `f6aa38f`. DeepEP has only two commits in between: `b5a33ee` (removes formatting and lint checks) and `f6aa38f` (switches the DeepJIT submodule to an HTTPS URL). Neither touches the dispatch / combine kernels, so this book's analysis of EP communication is unaffected. Because DeepEP now records an HTTPS DeepJIT URL, `scripts/build_vendor.sh` drops `GIT_REWRITE=(-c url."https://github.com/".insteadOf="git@github.com:")` and runs both `submodule update --init` calls directly, so build machines without an SSH key can still fetch every submodule.
+| `FlashMLA` | `bfba1fd` | High-performance CUDA kernels for Multi-head Latent Attention (MLA) and sparse Top-$k$ attention |
+| `DeepGEMM` / `DeepGEMM-Ascend` | `09e7d8e` / `fd5d22d` | FP8 / BF16 matrix multiplication and MoE grouped GEMM (dual backends for NVIDIA and Ascend) |
+| `DeepEP` / `DeepEP-Ascend` | `091d508` / `f5ea304` | Cross-GPU MoE token dispatch and combine collectives, plus `BucketBuffer` for Context Parallelism (CP) |
+| `DeepSelect` | `e90f113` | Fast Top-$k$ block selection kernel for sparse attention (DSA / NSA) |
 
 ---
 
-## 1.5 Lines of Code Distribution: Focus on the Core 10,000 Lines
+## 1.5 Lines of Code Distribution: Focus on the Core 12,000 Lines
 
-Counting all `.py`, `.cpp`, and `.hpp` files in the repository (excluding `vendor/` submodules) yields a total of **60,838 lines of code**:
+Counting all `.py`, `.cpp`, and `.hpp` files in the repository (excluding `vendor/` submodules) yields a total of **68,884 lines of code**:
 
 ![Figure 1-3  Lines of Code Breakdown Across DeepInfer Modules (data from data/deepinfer_loc.json, excluding vendor submodules)](images/plots_en/ch01_loc.png)
 
 Looking at Figure 1-3 immediately takes the intimidation out of reading a large codebase:
 
-- The largest slice, `layers/tilelang_ops/` (**23,331 lines**, nearly 40% of the repository), is the custom TileLang operator library; because it supports both NVIDIA CUDA (`cuda/`) and Huawei Ascend (`asc/`), every operator has two hardware implementations plus a dispatch wrapper.
-- The core code that actually governs how the inference engine schedules and runs—`csrc/` (**5,909 lines**), `engine/` (**1,957 lines**), and `worker/` (**2,805 lines**)—adds up to just **10,671 lines**!
+- The largest slice, `layers/tilelang_ops/` (**26,593 lines**, nearly 40% of the repository), is the custom TileLang operator library; because it supports both NVIDIA CUDA (`cuda/`) and Huawei Ascend (`asc/`), every operator has two hardware implementations plus a dispatch wrapper.
+- The core code that actually governs how the inference engine schedules and runs—`csrc/` (**7,374 lines**), `engine/` (**1,996 lines**), and `worker/` (**2,986 lines**)—adds up to just **12,356 lines**!
 
-In other words, once you master this 10,000-line core skeleton, you have mastered the essence of DeepInfer.
+In other words, once you master this 12,000-line core skeleton, you have mastered the essence of DeepInfer.
 
 ---
 

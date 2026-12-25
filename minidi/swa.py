@@ -1,9 +1,9 @@
 """滑动窗口（SWA）KV 的环形缓冲区，带投机解码回退余量。
 
 对照 DeepInfer：
-- deepinfer/worker/cache_engine.py L88 get_inference_swa_block_size：ring 长度 = window_size + DEEPINFER_MAX_BACKTRACKING_TOKENS；
-- deepinfer/environ.py L139：MAX_BACKTRACKING_TOKENS 取 max(环境变量, nextn + 1)；
-- 官方 Q&A：V4.1 推理视角 ring = 窗口 128 + 最大回退 6 = 134。
+- deepinfer/worker/cache_engine.py L90 get_inference_swa_block_size：ring 长度 = window_size + get_runtime_backtracking_tokens(max_nextn)；
+- deepinfer/environ.py L232：运行时回退余量取 max(业务上限, 3 * max_nextn + 1)；V4.1 开启投机时为 16，主模型 ring = 128 + 16 = 144。
+- 本文件用单步下界 W + nextn 做教学实测；官方 Q&A 仍写着旧的 134。
 SWA KV 放在每个请求一个定长 slot 的 state cache 里（不走分页块），位置 p 写到 p % ring。
 
 一次 decode forward 先把 k = 1 + 草稿数 个位置全部写进 ring，再并行做注意力。

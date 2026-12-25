@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CH = ROOT / "chapters"
 CH_EN = ROOT / "chapters_en"
 MIN_FIGURES = 28
-SHA = "553741557a57df44a46fb3ab72b6aafeaf945337"
+SHA = "cdd32f0ce5827ccdb817745d961d27c5353ec61e"
 SECRET = re.compile(r"(sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
 
 errors = []

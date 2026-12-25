@@ -33,11 +33,11 @@
 
 ### 与 DeepInfer 源码的完整印证
 这个推导与我们在第 4.3 节看到的 DeepInfer 真实源码严丝合缝地对上了：
-1. **直接取下界 $W + \text{nextn}$ 的两处代码**：
-   - DeepInfer 的压缩边界状态 Ring（`get_inference_compress_block_size`，`cache_engine.py` L131–L133 及 `compress.py` L98）计算公式正是 `compress_ratio + DEEPINFER_MAX_BACKTRACKING_TOKENS - 1 = ratio + nextn`；
-   - DFlash 草稿模型自己的 SWA 层（`get_kv_index.py` L183）使用的有效窗口槽位数也是 `window_size + dflash_block_size = 128 + 5 = 133`。
-2. **主模型 SWA Ring 取 $W + \text{nextn} + 1 = 128 + 6 = 134$ 的原因**：
-   正如第 4.3 节所解析，主模型 SWA 除了满足单步前向与回退下界（133 槽）之外，还要支持跨 128 边界时的状态快照落盘（`do_copy_state` & `select_state_slice`）、Prefill 阶段加载严格先前的 128 个历史位置（`make_swa_block_load_plan`）以及 YoCo 预填充尾部保留（`keep_tokens = 134`），因此直接加上了完整的单步最大长度 `DEEPINFER_MAX_BACKTRACKING_TOKENS = nextn + 1 = 6`。
+1. **单步下界 $W + \text{nextn}$ 仍解释 DFlash**：
+   - DFlash 草稿模型自己的 SWA 层（`get_kv_index.py` L185）使用的有效窗口槽位数是 `window_size + dflash_block_size = 128 + 5 = 133`。
+   - `minidi` 的小数字实验验证的就是这个单步下界：少 1 个槽，历史窗口就会被覆盖。
+2. **主模型 Ring 用运行时回退余量，而不是 `nextn + 1`**：
+   第 4.3 节已经说明，`get_runtime_backtracking_tokens(max_nextn)` 在 V4.1 开启投机时取 16。因此压缩状态 Ring 是 `ratio + 15`（`cache_engine.py` L230–L231），主模型 SWA Ring 是 `128 + 16 = 144`（L90–L93）。官方 Q&A 仍写着 134 / +6，以代码为准。YoCo 的 `keep_tokens` 检查用的是业务回退上限（默认 0），README 推荐 140，不要和 Ring 长度混成同一个数。
 
 ---
 
@@ -47,7 +47,7 @@
 
 ```{.mermaid caption="图 15-2　minidi/eplb.py 复刻的两阶段专家负载均衡算法流程"}
 flowchart LR
-  subgraph Stage1["第一阶段：replicate(tokens, num_physical)<br/>（对应 rebalance_experts_global）"]
+  subgraph Stage1["第一阶段：replicate(tokens, num_physical)<br/>（对应 eplb_replicate）"]
     direction TB
     R1["输入历史步负载矩阵 tokens [T, E]<br/>初始每个逻辑专家 1 个副本 (count = 1)"] --> R2["循环 M = num_physical - E 轮：<br/>枚举给哪个逻辑专家 j 增加 1 个副本，<br/>能使 Σ_t max_e (tokens[t,e] / count[e]) 最小"]
     R2 --> R3["生成物理到逻辑映射表 p2l [E + M]<br/>并将各逻辑专家的负载均分给其所有副本"]
@@ -62,7 +62,7 @@ flowchart LR
   Stage1 --> Stage2
 ```
 
-看 `minidi/eplb.py` L16–L52 的核心代码，连打破平局的微小偏置 `+ np.arange(E) * 1e-4` 都与 DeepInfer 原版保持一致：
+看 `minidi/eplb.py` L13–L52 的核心代码，连打破平局的微小偏置 `+ np.arange(E) * 1e-4` 都与 DeepInfer 原版保持一致：
 
 ```python
 def replicate(tokens: np.ndarray, num_physical: int) -> np.ndarray:
@@ -87,7 +87,7 @@ def replicate(tokens: np.ndarray, num_physical: int) -> np.ndarray:
 
 ## 15.3 25 行手写多 DP 卡步型两轮投票（`minidi/vote.py`）
 
-最后看 `minidi/vote.py`（共 25 行），它完整复刻了第 3.2 节图 3-1 中 `scheduler.hpp` L296–L344 的跨 DP 卡 `ALL(70)` / `ANY(100)` 两轮投票协议：
+最后看 `minidi/vote.py`（共 25 行），它完整复刻了第 3.2 节图 3-1 中 `scheduler.hpp` L340–L386 的跨 DP 卡 `ALL(70)` / `ANY(100)` 两轮投票协议：
 
 ```python
 def decide(decode_step: int, wants: list[bool], can_schedule: list[bool],

@@ -15,11 +15,11 @@ DeepInfer solves the first pain point with the **DFlash (also referred to as DSp
 
 ## 6.1 The DFlash Draft Model: One Parallel Forward Pass for Features, Step-by-Step Sampling via a Markov Head
 
-Open `deepinfer/model_executor/models/mtp/dflash.py` (L90–L346) and `layers/sampler.py`, and you will see that the `nextn` (MTP) speculative module in DeepInfer is not a traditional Transformer layer executed serially step by step, but a purpose-built **`DFlashDraftModel`** (L98–L104 explicitly asserts that only `DFlashNextPredictHeadHC` is supported).
+Open `deepinfer/model_executor/models/mtp/dflash.py` (411 lines) and `layers/sampler.py`, and you will see that the `nextn` (MTP) speculative module in DeepInfer is not a traditional Transformer layer executed serially step by step, but a purpose-built **`DFlash`** (from L86; L100–L101 supports only `DFlashNextPredictHeadHC`).
 
 Its workflow is divided into three ingenious steps, all completed seamlessly within a single Decode step:
 
-```{.mermaid caption="Figure 6-1  Three-step pipeline of the DFlash speculative draft module: parallel feature extraction + serial Markov sampling (dflash.py L140–L345)"}
+```{.mermaid caption="Figure 6-1  Three-step pipeline of the DFlash speculative draft module: parallel feature extraction + serial Markov sampling (dflash.py L207–L360)"}
 flowchart TB
   subgraph Step12["Stage 1: Main Model Updates Cache + Parallel Feature Extraction Across 5 Draft Positions"]
     direction LR
@@ -36,16 +36,16 @@ flowchart TB
 
 Cross-referencing the source code in `dflash.py`, these three steps combine speed and accuracy to the extreme:
 
-1. **Zero-overhead sharing of main model features (`update_main_cache`, `deepseek.py` L223 & `dflash.py` L140–L175)**:
+1. **Zero-overhead sharing of main model features (`update_main_cache`, `deepseek.py` L251 and `dflash.py` L207–L237)**:
    DFlash does not need its own separate prefill pass. While the main model runs its forward pass, it concatenates the hidden states from several target layers (`dspark_target_layer_ids`), projects them into K and V via `main_kv_proj`, and writes them directly into DFlash's own SWA circular buffer.
-2. **Filling placeholders with noise to run all draft positions in a single parallel pass (`_embed_draft_init_tokens` & `forward_drafts`, L230–L277)**:
+2. **Filling placeholders with noise to run all draft positions in a single parallel pass (`_embed_draft_init_tokens` & `forward_drafts`, L239–L278)**:
    Upon entering the sampling stage, the main model first samples 1 guaranteed-accepted **`golden_token`** from the last verified position of the previous round. Next, DFlash constructs an initial sequence of length `dflash_block_size = nextn = 5` for each request: position 0 holds the newly sampled `golden_token`, while positions $1 \dots 4$ are all filled with a fixed placeholder token `dflash_noise_token_id`! It then feeds all 5 positions **into DFlash's Transformer layer in a single parallel batch** (`forward_drafts`), running one forward pass over a sliding window of `128 + 5 = 133` (accelerated by a dedicated `DFlashCudaGraphRunner`) to obtain the backbone features `hidden_states` for all 5 positions.
-3. **Injecting autoregressive dependency via the Markov Head + scoring via the ConfidenceHead (`sample_drafts`, L279–L345)**:
+3. **Injecting autoregressive dependency via the Markov Head + scoring via the ConfidenceHead (`sample_drafts`, from L288)**:
    Since positions $1 \dots 4$ were fed blind noise tokens as input, how does the $i$-th draft know which word was actually sampled at the $(i-1)$-th draft?
    `sample_drafts` resolves this with an ultra-lightweight loop `for step_i in range(5):`:
    - When `step_i == 0`, it feeds the `hidden_states` at position 0 directly into the shared vocabulary head `lm_head` to sample the first draft token `draft[0]`;
    - When `step_i >= 1`, it takes the token embedding of the draft word `draft[step_i - 1]` just sampled in the previous step, passes it through a lightweight two-layer projection `markov_w2(act(markov_w1(norm(prev_emb))))` to obtain `markov_out`, adds it to the backbone features at the current position (`combined_states = hidden_states_i + markov_out`), and feeds the sum into `lm_head` to sample `draft[step_i]`!
-   - At the same time, it feeds `combined_states` into the **`ConfidenceHead`** (L312–L315) to immediately predict the independent probability `confidence_rates[:, step_i]` that the current draft token will be accepted by the main model!
+   - At the same time, it feeds `combined_states` into the **`ConfidenceHead`** (L319) to immediately predict the independent probability `confidence_rates[:, step_i]` that the current draft token will be accepted by the main model!
 
 In this way, the heavy Transformer attention layer runs only **1 parallel forward pass**, while serial autoregression is confined to two tiny matrices (the Markov Head). This preserves conditional dependencies across multi-step drafts while keeping draft generation latency to an absolute minimum.
 
@@ -55,7 +55,7 @@ In this way, the heavy Transformer attention layer runs only **1 parallel forwar
 
 Now every request holds 5 draft tokens along with 5 independent confidence scores $c_1, c_2, c_3, c_4, c_5 \in [0, 1]$ produced by the `ConfidenceHead`.
 
-Note a crucial mathematical fact (see the comment in `process_MTPInfo` at `scheduler.hpp` L1242–L1250):
+Note a crucial mathematical fact (see the comment in `process_MTPInfo` at `scheduler.hpp` L1345):
 
 > "The confidence rate returned by modeling is independent for each token; a **cumulative product** must be computed before use."
 
@@ -73,24 +73,24 @@ Notice that verifying the 1st draft gives a $0.90$ chance of gaining an extra to
 
 ## 6.3 `MTPVarlen::schedule`: Greedily Searching for Peak Throughput
 
-This algorithm for "pruning low-yield drafts to hit the optimal graph bucket" is implemented in `csrc/engine/mtp_varlen.hpp` (L150–L267). Its logic is remarkably intuitive and can be broken down into four steps:
+This algorithm for "pruning low-yield drafts to hit the optimal graph bucket" is implemented in `csrc/engine/mtp_varlen.hpp` (`schedule` from L161; the file is 343 lines). Its logic is remarkably intuitive and can be broken down into four steps:
 
 1. **Mandatory baseline tokens**: Suppose there are $B$ active requests in this step. Each request must verify at least 1 main input token (the token sampled in the previous step), which is 100% guaranteed to produce 1 new token. Thus, the initial total batch size is $\text{cur\_bsz} = B$, and the initial expected token yield is $\text{cur\_expected} = B$.
-2. **Sort all candidate drafts globally by cumulative acceptance rate in descending order**: Push the cumulative acceptance rates $p_{i, j}$ of all 5 drafts across each of the $B$ requests into a single global array `queue`, and sort `queue` in descending order of $p_{i, j}$ (L188–L214).
+2. **Sort all candidate drafts globally by cumulative acceptance rate in descending order**: Push the cumulative acceptance rates $p_{i, j}$ of all 5 drafts across each of the $B$ requests into a single global array `queue`, and sort `queue` in descending order of $p_{i, j}$ (L198–L225).
    - *Quiz: After sorting globally by value, could we ever encounter an invalid state where a request's 3rd draft is selected, but its 2nd draft is not?*
    - *Answer: Never!* Because within any single request, the cumulative acceptance rates are monotonically non-increasing ($p_{i, 1} \ge p_{i, 2} \ge \dots \ge p_{i, 5}$). When taking a prefix from largest to smallest, an earlier draft will always be selected before a later draft of the same request, naturally forming a valid prefix!
 3. **Add drafts one by one and evaluate expected throughput**: Traverse `queue` from highest to lowest. Each time the $k$-th high-value draft is added, the total token count becomes $\text{cur\_bsz} = B + k$, and the expected output increases by $\text{cur\_expected} += p_{(k)}$. Next, look up the estimated execution time $\text{time\_ms}(\text{cur\_bsz})$ for the CUDA Graph bucket corresponding to $\text{cur\_bsz}$, and compute the expected throughput:
    $$\text{Throughput}(\text{cur\_bsz}) = \frac{\text{cur\_expected}}{\text{time\_ms}(\text{cur\_bsz})}$$
-   Record the optimal total token budget **`best_bsz`** that maximizes $\text{Throughput}$ (L235–L259).
-4. **Distribute quotas according to `best_bsz`**: Assign the top `best_bsz - B` selected drafts in `queue` back to their respective requests, yielding each request's actual verification length `seqlens_q[i]` for this step (L263–L266).
+   Record the optimal total token budget **`best_bsz`** that maximizes $\text{Throughput}$ (L240–L325).
+4. **Distribute quotas according to `best_bsz`**: Assign the top `best_bsz - B` selected drafts in `queue` back to their respective requests, yielding each request's actual verification length `seqlens_q[i]` for this step (L330–L333).
 
-Here, the single-step runtime estimation formula is (L243):
+Here, the single-step runtime estimate still adds the bucket baseline, the slope term, and the sampler time:
 
 $$\text{time\_ms} = \text{baseline\_ms}(\text{graph\_size}) + \text{slope\_ms} \times \text{graph\_size} + \text{sampler\_ms}$$
 
-- `baseline_ms`: The baseline step-function latency measured during engine startup (`warm_up_model`) by timing each CUDA Graph bucket 5 times, dropping the min/max outliers, and averaging (`model_runner.py` L562 `profile_decode_perf`);
-- `slope_ms`: The median slope dynamically tracked at runtime by `ForwardRuntimeEstimator` (L44–L131) over the most recent 5,000 steps as `(measured forward_ms - baseline_ms) / graph_size`, compensating for the growth in attention latency as context length increases;
-- `sampler_ms`: The median sampler latency over the last 9 steps, tracked by `SamplerRuntimeEstimator` (L20–L42).
+- `baseline_ms`: The baseline step-function latency measured during engine startup (`warm_up_model`) by timing each CUDA Graph bucket 5 times, dropping the min/max outliers, and averaging (`model_runner.py` L606 `profile_decode_perf`);
+- `slope_ms`: The median slope dynamically tracked at runtime by `ForwardRuntimeEstimator` (L52–L130) over the most recent 5,000 steps as `(measured forward_ms - baseline_ms) / graph_size`, compensating for the growth in attention latency as context length increases;
+- `sampler_ms`: The median sampler latency over the last 9 steps, tracked by `SamplerRuntimeEstimator` (L24–L46).
 
 By running an example with 8 requests and 5 drafts per request through `minidi/varlen.py` (which is line-by-line isomorphic to the C++ implementation), we can visualize this throughput curve with its step jumps:
 
@@ -106,7 +106,7 @@ Finally, let's examine an elegant design that weaves together Chapter 5 (ZOS) an
 
 When asynchronous scheduling (ZOS) is enabled and the CPU is running `schedule(N+1)`, **the `ConfidenceHead` for step $N$ (the previous round) has not finished executing on the GPU yet!** The CPU only has the older confidence scores copied back from an even earlier round (**step $N-2$**). How can it schedule variable-length verification for step $N+1$?
 
-DeepInfer (comments in `mtp_varlen.hpp` L160–L169 and `worker.py` L218–L219) adopts a two-level cooperative scheme: **"the CPU fixes the total budget using step $N-2$ confidences, while the GPU reallocates per-request quotas in place using the freshly computed step $N-1$ confidences"**:
+DeepInfer (comments in `mtp_varlen.hpp` L173–L180 and `worker.py` L241–L251) adopts a two-level cooperative scheme: **"the CPU fixes the total budget using step $N-2$ confidences, while the GPU reallocates per-request quotas in place using the freshly computed step $N-1$ confidences"**:
 
 ```{.mermaid caption="Figure 6-3  CPU-GPU cooperative variable-length verification under asynchronous scheduling (ZOS) (mtp_varlen.hpp & schedule_mtp_varlen.py)"}
 flowchart TB

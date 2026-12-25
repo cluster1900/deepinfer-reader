@@ -15,11 +15,11 @@ DeepInfer 用 **DFlash（官方 Q&A 亦称 DSpark）并行草稿架构** 解决�
 
 ## 6.1 DFlash 草稿模型：一次前向并行算特征，马尔可夫头逐步采样
 
-打开 `deepinfer/model_executor/models/mtp/dflash.py`（L90–L346）和 `layers/sampler.py`，你会发现 DeepInfer 里的 `nextn`（MTP）投机模块不是传统的每步串行跑一层 Transformer，而是专门设计的 **`DFlashDraftModel`**（代码 L98–L104 明确断言只支持 `DFlashNextPredictHeadHC`）。
+打开 `deepinfer/model_executor/models/mtp/dflash.py`（全文 411 行）和 `layers/sampler.py`，你会发现 DeepInfer 里的 `nextn`（MTP）投机模块不是传统的每步串行跑一层 Transformer，而是专门设计的 **`DFlash`**（L86 起；L100–L101 明确只支持 `DFlashNextPredictHeadHC`）。
 
 它的工作流程分为极为精巧的三步，全部在一次 Decode 步中一气呵成：
 
-```{.mermaid caption="图 6-1　DFlash 投机草稿模块的“并行提特征 + 串行马尔可夫采样”三步流水线（dflash.py L140–L345）"}
+```{.mermaid caption="图 6-1　DFlash 投机草稿模块的“并行提特征 + 串行马尔可夫采样”三步流水线（dflash.py L207–L360）"}
 flowchart TB
   subgraph Step12["第一阶段：主模型顺带更新缓存 + 5 个草稿位一次并行提特征"]
     direction LR
@@ -36,16 +36,16 @@ flowchart TB
 
 对照 `dflash.py` 的源码，这三步把“快”和“准”结合到了极致：
 
-1. **零开销共享主模型特征（`update_main_cache`，`deepseek.py` L223 & `dflash.py` L140–L175）**：
+1. **零开销共享主模型特征（`update_main_cache`，`deepseek.py` L251 与 `dflash.py` L207–L237）**：
    DFlash 不需要自己单独做 prefill。主模型在跑前向时，会把若干目标层（`dspark_target_layer_ids`）的隐藏状态拼接起来，通过 `main_kv_proj` 投影成 K 和 V，直接写进 DFlash 自己的 SWA 环形缓冲区里。
-2. **用噪声占位，一次并行跑完所有草稿层（`_embed_draft_init_tokens` & `forward_drafts`，L230–L277）**：
+2. **用噪声占位，一次并行跑完所有草稿层（`_embed_draft_init_tokens` & `forward_drafts`，L239–L278）**：
    进入采样阶段后，主模型先对上一轮验证通过的最后一个位置采样出 1 个必定接受的 **`golden_token`**。接着，DFlash 为每条请求构造长度为 `dflash_block_size = nextn = 5` 的初始序列：第 0 个位置放刚刚采出的 `golden_token`，第 $1 \dots 4$ 个位置全部填固定的占位符 `dflash_noise_token_id`！然后把这 5 个位置**一次性并行送入 DFlash 的 Transformer 层**（`forward_drafts`），在 `128 + 5 = 133` 的滑动窗口上做一次前向（有独立的 `DFlashCudaGraphRunner` 加速），拿到 5 个位置的骨干特征 `hidden_states`。
-3. **马尔可夫头（Markov Head）注入自回归依赖 + 置信度头（ConfidenceHead）打分（`sample_drafts`，L279–L345）**：
+3. **马尔可夫头（Markov Head）注入自回归依赖 + 置信度头（ConfidenceHead）打分（`sample_drafts`，L288 起）**：
    既然第 $1 \dots 4$ 个位置输入的是盲猜的噪声 token，怎么让第 $i$ 个草稿知道第 $i-1$ 个草稿到底采出了哪个词呢？
    `sample_drafts` 用一个极轻量的循环 `for step_i in range(5):` 解决这个问题：
    - 当 `step_i == 0` 时，直接把第 0 个位置的 `hidden_states` 送进共享词表头 `lm_head` 采样出第一个草稿 `draft[0]`；
    - 当 `step_i >= 1` 时，取出上一步刚采出的草稿词 `draft[step_i - 1]` 的词向量，经过两层轻量投影 `markov_w2(act(markov_w1(norm(prev_emb))))` 得到 `markov_out`，加到当前位置的骨干特征上（`combined_states = hidden_states_i + markov_out`），再送入 `lm_head` 采样出 `draft[step_i]`！
-   - 与此同时，把 `combined_states` 送入 **`ConfidenceHead`**（L312–L315），立刻预测出当前草稿 token 被主模型接受的独立概率 `confidence_rates[:, step_i]`！
+   - 与此同时，把 `combined_states` 送入 **`ConfidenceHead`**（L319），立刻预测出当前草稿 token 被主模型接受的独立概率 `confidence_rates[:, step_i]`！
 
 这样一来，沉重的 Transformer 注意力层只跑了 **1 次并行前向**，而串行自回归只发生在极轻量的两层小矩阵（Markov Head）上，既保住了多步草稿之间的条件依赖，又把草稿生成耗时压到了最低。
 
@@ -55,7 +55,7 @@ flowchart TB
 
 现在，每条请求手里都有了 5 个草稿 token，以及 `ConfidenceHead` 给出的 5 个独立置信度 $c_1, c_2, c_3, c_4, c_5 \in [0, 1]$。
 
-请注意一个关键的数学事实（见 `scheduler.hpp` L1242–L1250 `process_MTPInfo` 的中文注释）：
+请注意一个关键的数学事实（见 `scheduler.hpp` L1345 `process_MTPInfo` 的中文注释）：
 
 > “modeling 返回的 confidence rate 是每个 token 独立的，使用前要做一个**累乘**。”
 
@@ -73,24 +73,24 @@ $$[0.90,\; 0.72,\; 0.36,\; 0.18,\; 0.072]$$
 
 ## 6.3 `MTPVarlen::schedule`：贪心寻找吞吐量最高点
 
-这套“砍鸡肋草稿、卡最佳档位”的算法实现在 `csrc/engine/mtp_varlen.hpp`（L150–L267）中。它的逻辑非常直观，我们可以用四步把它算明白：
+这套“砍鸡肋草稿、卡最佳档位”的算法实现在 `csrc/engine/mtp_varlen.hpp`（`schedule` 从 L161 起，全文 343 行）中。它的逻辑非常直观，我们可以用四步把它算明白：
 
 1. **保底必算项**：假设本步有 $B$ 条活跃请求。每条请求至少要验证 1 个主输入 token（上一步刚采出的那个 token），它 100% 会产出 1 个新 token。所以初始总长度 $\text{cur\_bsz} = B$，初始期望产出 $\text{cur\_expected} = B$。
-2. **所有候选草稿按累乘接受率从高到低排队**：把 $B$ 条请求各自手头的 5 个草稿的累乘接受率 $p_{i, j}$ 全部丢进同一个全局数组 `queue` 里，按 $p_{i, j}$ 从大到小降序排列（L188–L214）。
+2. **所有候选草稿按累乘接受率从高到低排队**：把 $B$ 条请求各自手头的 5 个草稿的累乘接受率 $p_{i, j}$ 全部丢进同一个全局数组 `queue` 里，按 $p_{i, j}$ 从大到小降序排列（L198–L225）。
    - *思考题：全局按数值排序后，会不会出现“某条请求的第 3 个草稿入选了，但它的第 2 个草稿没入选”的非法情况？*
    - *答案：绝不会！* 因为同一条请求内部的累乘接受率满足单调不增（$p_{i, 1} \ge p_{i, 2} \ge \dots \ge p_{i, 5}$），按从大到小取前缀时，排在前面的草稿必定先于排在后面的草稿入选，天然构成合法的前缀！
 3. **逐个往锅里加草稿，算期望吞吐量**：从高到低遍历 `queue`，每加入第 $k$ 个高价值草稿，总 token 数变成 $\text{cur\_bsz} = B + k$，期望产出变成 $\text{cur\_expected} += p_{(k)}$。接着查询 $\text{cur\_bsz}$ 对应的 CUDA Graph 档位估计耗时 $\text{time\_ms}(\text{cur\_bsz})$，计算期望吞吐量：
    $$\text{Throughput}(\text{cur\_bsz}) = \frac{\text{cur\_expected}}{\text{time\_ms}(\text{cur\_bsz})}$$
-   记录下令 $\text{Throughput}$ 达到最大值的最佳总预算 **`best_bsz`**（L235–L259）。
-4. **按 `best_bsz` 分发名额**：把 `queue` 前 `best_bsz - B` 个入选草稿分回各自所属的请求，得到每条请求本步真正要验证的长度 `seqlens_q[i]`（L263–L266）。
+   记录下令 $\text{Throughput}$ 达到最大值的最佳总预算 **`best_bsz`**（L240–L325）。
+4. **按 `best_bsz` 分发名额**：把 `queue` 前 `best_bsz - B` 个入选草稿分回各自所属的请求，得到每条请求本步真正要验证的长度 `seqlens_q[i]`（L330–L333）。
 
-其中，单步耗时估计公式为（L243）：
+其中，单步耗时估计仍按档位基准耗时、斜率与采样器耗时相加；
 
 $$\text{time\_ms} = \text{baseline\_ms}(\text{graph\_size}) + \text{slope\_ms} \times \text{graph\_size} + \text{sampler\_ms}$$
 
-- `baseline_ms`：引擎启动 `warm_up_model` 时，对每个 CUDA Graph 档位实测 5 次去掉极值求平均得到的基准阶梯耗时（`model_runner.py` L562 `profile_decode_perf`）；
-- `slope_ms`：`ForwardRuntimeEstimator`（L44–L131）在运行过程中根据最近 5,000 步的 `(实测 forward_ms - baseline_ms) / graph_size` 动态统计的中位数斜率，用来补偿上下文变长带来的注意力耗时增长；
-- `sampler_ms`：`SamplerRuntimeEstimator`（L20–L42）统计的最近 9 步采样器耗时中位数。
+- `baseline_ms`：引擎启动 `warm_up_model` 时，对每个 CUDA Graph 档位实测 5 次去掉极值求平均得到的基准阶梯耗时（`model_runner.py` L606 `profile_decode_perf`）；
+- `slope_ms`：`ForwardRuntimeEstimator`（L52–L130）在运行过程中根据最近 5,000 步的 `(实测 forward_ms - baseline_ms) / graph_size` 动态统计的中位数斜率，用来补偿上下文变长带来的注意力耗时增长；
+- `sampler_ms`：`SamplerRuntimeEstimator`（L24–L46）统计的最近 9 步采样器耗时中位数。
 
 我们用 `minidi/varlen.py`（与 C++ 逐行同构）跑一个 8 请求、每请求 5 草稿的例子，就能亲眼看到这条带有阶梯跳变的吞吐曲线：
 
@@ -106,7 +106,7 @@ $$\text{time\_ms} = \text{baseline\_ms}(\text{graph\_size}) + \text{slope\_ms} \
 
 开启异步调度 ZOS 后，当 CPU 在跑 `schedule(N+1)` 时，**第 $N$ 步（也就是上一轮）的 `ConfidenceHead` 还在 GPU 上没算完呢！** CPU 手里只有更早一轮（**第 $N-2$ 轮**）拷回来的旧置信度。这该怎么排第 $N+1$ 步的变长验证？
 
-DeepInfer（`mtp_varlen.hpp` L160–L169 注释与 `worker.py` L218–L219）采用了一套**“CPU 用 $N-2$ 轮置信度定总盘子，GPU 用刚出炉的 $N-1$ 轮置信度重分名额”**的两级协作方案：
+DeepInfer（`mtp_varlen.hpp` L173–L180 注释与 `worker.py` L241–L251）采用了一套**“CPU 用 $N-2$ 轮置信度定总盘子，GPU 用刚出炉的 $N-1$ 轮置信度重分名额”**的两级协作方案：
 
 ```{.mermaid caption="图 6-3　异步调度（ZOS）下 CPU 与 GPU 协同完成变长验证（mtp_varlen.hpp & schedule_mtp_varlen.py）"}
 flowchart TB

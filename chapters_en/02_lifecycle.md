@@ -8,14 +8,14 @@ In this chapter, we set aside kernel-level details and instead attach a GPS trac
 
 ## 2.1 Phase 1: Engine Startup (`LLM` and `LLMEngine.__init__`)
 
-When you write `llm = LLM(model="deepseek-ai/DeepSeek-V4.1-Flash-1017")`, the entrypoint class `LLM.__init__` (`deepinfer/entrypoints/llm.py` L54–L87) assembles `EngineArgs` and instantiates the core `LLMEngine` object. Notice a crucial difference in default behavior between online and offline modes:
+When you write `llm = LLM(model="deepseek-ai/DeepSeek-V4.1-Flash-1017")`, the entrypoint class `LLM.__init__` (`deepinfer/entrypoints/llm.py` L54–L87) assembles `EngineArgs` and instantiates the core `LLMEngine` object. The preemption default is now uniform:
 
-- **Online serving defaults to "abort on preemption"**: `EngineArgs.stop_preempted_request` defaults to `True` (`engine/arg_utils.py` L40). When GPU memory blocks run short, a preempted request is immediately terminated with `finish_reason = "insufficient_system_resource"`.
-- **Offline `LLM` defaults to "recompute on preemption"**: `LLM.__init__` overrides this setting via `kwargs.setdefault("stop_preempted_request", False)` (L68), so that when memory is tight during offline batch processing, preempted requests are returned to the waiting queue to be prefilled again, ensuring no batch job is dropped (Chapter 3 explains why in detail).
+- **Both online and offline modes default to "abort on preemption"**: `EngineArgs.stop_preempted_request` defaults to `True` (`engine/arg_utils.py` L40), and the offline entrypoint `LLM.__init__` keeps that behavior with `kwargs.setdefault("stop_preempted_request", True)` (L68).
+- **The Python config forces the switch on**: `SchedulerConfig` asserts that `stop_preempted_request` must be `True` (`config.py` L224), with the comment “Preemption recompute is disabled”. When GPU memory blocks run short, a preempted request is terminated with `finish_reason = "insufficient_system_resource"`. The C++ `_preempt` path still contains a recompute branch, but the current Python entrypoints never enable it (Chapter 3 walks through that code).
 
-Control then enters `LLMEngine.__init__` (`deepinfer/engine/llm_engine.py` L155–L305), which completes initialization across two macro-stages:
+Control then enters `LLMEngine.__init__` (`deepinfer/engine/llm_engine.py` L156–L307), which completes initialization across two macro-stages:
 
-```{.mermaid caption="Figure 2-1  The Six Initialization Steps of LLMEngine (llm_engine.py L155–L305, L416–L458)"}
+```{.mermaid caption="Figure 2-1  The Six Initialization Steps of LLMEngine (llm_engine.py L156–L307, L439–L479)"}
 flowchart TB
   subgraph Row1["Stage 1: Tokenizer, CP Worker Spawning & Memory Capacity Profiling"]
     direction LR
@@ -32,19 +32,19 @@ flowchart TB
 
 Looking at Figure 2-1, keep in mind three foundational designs that run through the entire book:
 
-1. **How are processes organized?** Each Data Parallel (DP) rank is a completely independent `LLMEngine` process (offline scripts launch them via `launch_dp` in `examples/_launch.py`). Within a single DP process, child processes are spawned only when Context Parallelism (CP) is enabled: the `Worker` for `cp_rank = 0` lives directly inside the main process (acting as the `driver_worker`), while `Worker` instances for `cp_rank >= 1` run as child processes that receive method names and arguments broadcast from the driver via `cp_broadcast_object` (`worker/base.py` L290–L302).
-2. **Why are there two `BlockManager` instances?** `self.block_manager` manages the paged KV pool sliced into fixed token blocks, whereas `self.state_manager` (L265–L266) manages the fixed-size state pool where each active request exclusively occupies a single slot (holding SWA sliding windows, KV compression boundary states, etc.). A request must acquire resources from both managers simultaneously before it can run (see Chapter 4).
-3. **Why enforce an "80% capacity gate"?** Inside `_init_cache` (L445–L451), if the maximum sequence length of a single request (`runtime_max_model_len`) exceeds 80% of the total GPU paged KV capacity, the engine immediately raises a `ValueError` and refuses to start. This reserves headroom for concurrent requests and in-flight token reservations, preventing a single ultra-long sequence from deadlocking the entire memory pool (see Chapters 4 and 12).
+1. **How are processes organized?** Each Data Parallel (DP) rank is a completely independent `LLMEngine` process (offline scripts launch them via `launch_dp` in `examples/_launch.py`). Within a single DP process, child processes are spawned only when Context Parallelism (CP) is enabled: the `Worker` for `cp_rank = 0` lives directly inside the main process (acting as the `driver_worker`), while `Worker` instances for `cp_rank >= 1` run as child processes that receive method names and arguments broadcast from the driver via `cp_broadcast_object` (`worker/base.py` L121–L125, L317–L328).
+2. **Why are there two `BlockManager` instances?** `self.block_manager` manages the paged KV pool sliced into 128-token blocks, whereas `self.state_manager` (L266–L267) manages the fixed-size state pool where each active request exclusively occupies a single slot (holding SWA sliding windows, KV compression boundary states, etc.). A request must acquire resources from both managers simultaneously before it can run (see Chapter 4).
+3. **Why enforce an "80% capacity gate"?** Inside `_init_cache` (L468–L474), if the maximum sequence length of a single request (`runtime_max_model_len`) exceeds 80% of the total GPU paged KV capacity, the engine immediately raises a `ValueError` and refuses to start. This reserves headroom for concurrent requests and in-flight token reservations, preventing a single ultra-long sequence from deadlocking the entire memory pool (see Chapters 4 and 12).
 
 ---
 
 ## 2.2 Phase 2: Request Enqueueing and State Machine (`add_request`)
 
-When `llm.generate(prompts, sampling_params)` is called, each prompt is tokenized and passed to `LLMEngine.add_request` (`llm_engine.py` L472–L631). Before a request ever reaches the C++ scheduler, the Python layer performs validation and preprocessing:
+When `llm.generate(prompts, sampling_params)` is called, each prompt is tokenized and passed to `LLMEngine.add_request` (`llm_engine.py` L495–L657). Before a request ever reaches the C++ scheduler, the Python layer performs validation and preprocessing:
 
-- **Sanity checks**: An empty prompt raises a `ValueError` (L553); if any out-of-vocabulary token ID is detected, the engine logs an error and **silently drops the request (returning `None`)** so a single malformed request cannot crash the entire batch (L580–L589).
-- **Mutual exclusion between YoCo and `prompt_logprobs`**: When YoCo prefill truncation is enabled (Chapter 7), historical prefix tokens never compute logits in the second half of the model layers, so `prompt_logprobs` is forcibly disabled with a warning (L529–L538).
-- **Asynchronous compilation for Structured Outputs (SO)**: If a request carries a JSON Schema or regex constraint (`so_args`), it **does not enter the scheduler immediately**. Instead, it is submitted to a background thread pool via `so_matcher_builder.submit(seq, so_args, _enqueue)` to compile the grammar automaton; only after compilation finishes does the callback `_enqueue` invoke `scheduler.add_sequence` (L606–L631). This implements the "decoupling of grammar compilation from inference" highlighted in the Official Q&A.
+- **Sanity checks**: An empty prompt raises a `ValueError` (L576); if any out-of-vocabulary token ID is detected, the engine logs an error and **silently drops the request (returning `None`)** so a single malformed request cannot crash the entire batch (L606–L613).
+- **Mutual exclusion between YoCo and `prompt_logprobs`**: When YoCo prefill truncation is enabled (Chapter 7), historical prefix tokens never produce usable logits in the second half of the model layers, so `prompt_logprobs` is forcibly disabled with a warning (L552–L560).
+- **Asynchronous compilation for Structured Outputs (SO)**: If a request carries a JSON Schema or regex constraint (`so_args`), it **does not enter the scheduler immediately**. Instead, it is submitted to a background thread pool via `so_matcher_builder.submit(seq, sampling_params.so_args, _enqueue)` to compile the grammar automaton; only after compilation finishes does the callback `_enqueue` invoke `scheduler.add_sequence` (L630–L656). This implements the "decoupling of grammar compilation from inference" highlighted in the Official Q&A.
 
 Once inside the C++ layer, each request is wrapped in a `Sequence` object (`csrc/engine/sequence.hpp`), whose lifecycle transitions among the following states:
 
@@ -71,13 +71,13 @@ flowchart LR
   Active --> Term
 ```
 
-Notice a subtle detail: although the `SequenceStatus` enum defines `SWAPPED = 2`, not a single line of code in the repository ever sets a sequence's status to `SWAPPED`—DeepInfer completely removed the slow path of swapping KV blocks out to host CPU memory. When GPU memory runs out, requests are either terminated outright (online) or have their KV discarded to be prefilled again later (offline). Checking whether a request has finished in C++ takes just a single comparison: `status >= SequenceStatus::FINISHED_STOPPED` (L44).
+Notice a subtle detail: although the `SequenceStatus` enum defines `SWAPPED = 2`, not a single line of code in the repository ever sets a sequence's status to `SWAPPED`—DeepInfer completely removed the slow path of swapping KV blocks out to host CPU memory. Under the current production config, a request that runs out of KV blocks is terminated. The C++ path that returns a request to `WAITING` for recomputation is still present, for tests and for teaching. Checking whether a request has finished in C++ takes just a single comparison: `status >= SequenceStatus::FINISHED_STOPPED` (L44).
 
 ---
 
 ## 2.3 Phase 3: What Happens Inside a Single Step (`LLMEngine.step`)
 
-After requests are enqueued, `LLM._run_engine` (`llm.py` L168–L194) repeatedly calls `LLMEngine.step()` in a loop until all requests finish. The cross-layer call sequence within a single step is shown below:
+After requests are enqueued, `LLM._run_engine` (`llm.py` L170–L197) repeatedly calls `LLMEngine.step()` in a loop until all requests finish; once the queues are empty it also calls `flush_inflight_reqs()` so the last ZOS-deferred outputs are collected. The cross-layer call sequence within a single step is shown below:
 
 ```{.mermaid caption="Figure 2-3  Single-Step Call Sequence of LLMEngine.step() (Synchronous View; See Chapter 5 for Async ZOS Overlap)"}
 sequenceDiagram
@@ -100,7 +100,7 @@ sequenceDiagram
 
 Here lies an exceptionally clever engineering trick—**doing CPU housekeeping while the GPU is busy (`pre_sampler_sync` and `DeferredRelease`)**:
 
-In step 2 of Figure 2-3, the Worker launches the sampling kernels on the GPU and must then wait for the GPU to copy the sampled token IDs back to host memory before running step 4 (`post_process`). During this exact window while waiting for the GPU, the Worker immediately invokes the engine callback `pre_sampler_sync()` (`worker.py` L162–L165, `llm_engine.py` L971–L982) to knock out three pieces of CPU housekeeping in one go:
+In step 2 of Figure 2-3, the Worker launches the sampling kernels on the GPU and must then wait for the GPU to copy the sampled token IDs back to host memory before running step 4 (`post_process`). During this exact window while waiting for the GPU, the Worker immediately invokes the engine callback `pre_sampler_sync()` (`worker.py` L165–L168, `llm_engine.py` L859–L875) to knock out three pieces of CPU housekeeping in one go:
 
 1. Calls `deferred_release.release()`: returns the **previous step's** `SequenceMetadata` and `RequestOutput` objects back to their object pools and releases temporary references on forked blocks;
 2. Executes `finalize_seq` for finished requests (actually invoking `free_seq` to return KV blocks and State slots to their free lists);
@@ -125,9 +125,9 @@ $$\text{cache.num\_tokens} = \text{seq.get\_len()} - 1$$
 
 Why? Because the newest token (`last_output_token`) that was just sampled on the GPU at the end of the previous step has already been appended to the end of `seq.input.tokens` (increasing `get_len()` by 1), **but it has not yet been fed into the model as an input for a forward pass**, so its K and V vectors have not been computed yet! Only when the next decode step feeds that token into the model will its KV be written into the cache.
 
-Once you grasp this "always off by 1" invariant, how `Scheduler::process_outputs` (`scheduler.hpp` L872–L1022) updates the ledger becomes crystal clear:
+Once you grasp this "always off by 1" invariant, how `Scheduler::process_outputs` (`scheduler.hpp` L958–L1127) updates the ledger becomes crystal clear:
 
-```{.mermaid caption="Figure 2-4  Per-Request Ledger Update Flow in process_outputs (scheduler.hpp L898–L1016)"}
+```{.mermaid caption="Figure 2-4  Per-Request Ledger Update Flow in process_outputs (scheduler.hpp L994–L1114)"}
 flowchart TB
   subgraph Row1["Phase 1: In-Flight Settlement, Guard Checks & Optimistic Advance (advance_optimistically)"]
     direction LR
@@ -148,13 +148,13 @@ Let us trace both a **Prefill step** and a **Decode step** through Figure 2-4 us
    - Suppose a prompt has length $10$ (`get_len() = 10`, `num_tokens = 0`) and finishes in a single prefill step (`seqlen_q = 10`).
    - Calling `advance_optimistically(10)` advances `num_tokens` to $10$.
    - Next, the first output token sampled by the model is appended to the end of the sequence, so `get_len()` becomes $11$.
-   - No further adjustment is needed—the invariant $\text{num\_tokens} (10) = \text{get\_len()} (11) - 1$ holds naturally! At this exact moment, the request is moved into the `running` queue (L927).
+   - No further adjustment is needed—the invariant $\text{num\_tokens} (10) = \text{get\_len()} (11) - 1$ holds naturally! At this exact moment, the request is moved into the `running` queue.
 2. **A Decode step with speculative decoding**:
    - Entering the step, `get_len() = 11` and `num_tokens = 10` (the 11th token has not been fed through the model yet), accompanied by $5$ candidate draft tokens.
    - During this step, the model forward pass verifies `seqlen_q = 1 + 5 = 6` tokens in parallel (1 main input token + 5 draft tokens).
-   - Calling `advance_optimistically(6)` (`sequence.hpp` L216) saves the pre-step value `previous_num_tokens = 10` and optimistically advances `num_tokens` to $10 + 6 = 16$.
+   - Calling `advance_optimistically(6)` (`sequence.hpp` L217) saves the pre-step value `previous_num_tokens = 10` and optimistically advances `num_tokens` to $10 + 6 = 16$.
    - Suppose verification **accepts the first 2 of the 5 drafts, plus 1 bonus token sampled by the target model, appending a total of `token_cnt = 3` new tokens** to the sequence. Now `get_len()` grows from $11$ to $11 + 3 = 14$.
-   - The remaining 3 rejected drafts wrote KV entries during the forward pass, but those entries are invalid garbage! So at the end of the step, the scheduler calls `commit_processed_tokens(3)` (`sequence.hpp` L220):
+   - The remaining 3 rejected drafts wrote KV entries during the forward pass, but those entries are invalid garbage! So at the end of the step, the scheduler calls `commit_processed_tokens(3)` (`sequence.hpp` L222):
      $$\text{num\_tokens} = \text{previous\_num\_tokens} (10) + \text{token\_cnt} (3) = 13$$
    - Look at that: $\text{num\_tokens} (13) = \text{get\_len()} (14) - 1$ holds once again! The KV slots written by the 3 rejected drafts do not need to be zeroed out; the next decode step will simply overwrite them starting at position 13.
 

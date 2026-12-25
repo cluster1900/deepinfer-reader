@@ -23,54 +23,59 @@
 
 ---
 
-## 7.2 YoCo（You Only Cache Once）：为什么后半段层可以跳过一截 Prefill？
+## 7.2 YoCo（You Only Cache Once）：为什么后半段层不必把整段 Prefill 算完？
 
-在阅读第 2、4 章时，我们多次遇到过 `yoco` 这个词。到底什么是 **YoCo**？打开 `deepinfer/model_executor/models/deepseek.py`（L154–L245）和 `v4_modules/yoco.py`（L15–L60），它的完整机制跃然纸上：
+在阅读第 2、4 章时，我们多次遇到过 `yoco` 这个词。到底什么是 **YoCo**？打开 `deepinfer/model_executor/models/deepseek.py`（L119–L138、L218–L235）和 `v4_modules/yoco.py`（L14–L21），机制可以分成三步看：
 
 模型的全部 Transformer 层以 `n_prefill_layer`（例如第 20 层）为界，被切分成前后两半：
 
-- **前半段（Producer 层，`0 .. n_prefill_layer - 1`）**：负责计算并产出压缩 KV、索引 KV 以及需要落盘的 SWA 状态。在最后一层 Producer 结束时，还会把经过归一化后的隐藏状态保存为 **`shared_hidden`**。
-- **后半段（Consumer 层，`n_prefill_layer .. num_layers - 1`）**：它们自己**不再生成新的长程 KV**，而是直接通过跨层共享读取前半段算好的 `shared_hidden` / KV，或者只看极短的局部 SWA 窗口！
+- **前半段（Producer 层，`0 .. n_prefill_layer - 1`）**：负责计算并产出压缩 KV、索引 KV 以及需要落盘的 SWA 状态。
+- **后半段（Consumer 层，`n_prefill_layer .. num_layers - 1`）**：它们自己**不再生成新的长程 KV**，而是直接读取前半段算好的共享隐藏状态 / KV，或者只看局部 SWA 窗口。
 
-请顺着这个结构想一想：**既然在 Prefill 阶段，我们只需要模型吐出整段 Prompt 最后一个位置的预测 Token（以及为后续 Decode 准备好最后 134 个位置的 Consumer SWA 窗口），那么后半段 Consumer 层还有必要傻乎乎地把前面几千个历史 Token 全算一遍吗？**
+Prefill 阶段真正需要后半段给出的，是 Prompt 末尾窗口里的表示，以及最后一个位置的 logits。前面几千个 token 的 Consumer 计算，对后续 Decode 没有用。当前代码用两种截断模式实现这件事，由 `DEEPINFER_YOCO_PREFILL_TRUNCATION_MODE` 选择：
 
-**完全没必要！** 因为后半段层既不产出长程 KV，后面的 token 在后半段层里也只需要看最近 `keep_tokens = 134` 个位置的局部窗口！
+- **`compact`（生产推荐）**：走到 `yoco_boundary_layer_idx` 时，调用 `input_metadata.get_consumer_view()`（`deepseek.py` L220–L226），把后半段的行布局收成保留窗口。`prepare_tensor_input_v4.cpp` L249–L252 规定：逻辑保留区间是 `[max(0, data_len - keep_tokens), data_len)` 与当前 chunk 的交集；若整个 chunk 都落在保留区间之前，仍留下该 chunk **最后 1 个 token** 占位，避免空批次。
+- **`mask`**：不删行，全部 token 照常计算，只是矩形之外的可见域为空（同一文件 L251 注释）。
 
-```{.mermaid caption="图 7-1　YoCo 双段架构与 Prefill 截断机制（deepseek.py L185–L220 & v4_modules/yoco.py）"}
+`keep_tokens` 来自 `DEEPINFER_YOCO_PREFILL_KEEP_TOKENS`。启动检查要求它不小于 `window_size + DEEPINFER_MAX_BACKTRACKING_TOKENS`（`prepare_tensor_input_v4.cpp` L379–L384）。业务回退上限默认是 0，所以下限是 128；README 对 V4.1 推荐 **`keep_tokens = 140`**。官方 Q&A 的命中上限仍写着 `L − 134`，读的时候按当前代码理解即可。
+
+```{.mermaid caption="图 7-1　YoCo 双段架构与 Prefill 截断机制（deepseek.py L218–L235 & prepare_tensor_input_v4.cpp L249–L252）"}
 flowchart TB
   subgraph Producer["1. 前半段 Producer 层（第 0 .. n_prefill_layer - 1 层）"]
     direction LR
-    P1["输入完整 Prompt Chunk<br/>（例如 4096 个 token）"] --> P2["逐层计算 SWA 与压缩 KV 写入缓存；<br/>在分界点输出全长特征 + shared_hidden"]
+    P1["输入完整 Prompt Chunk<br/>（例如 4096 个 token）"] --> P2["逐层计算 SWA 与压缩 KV 写入缓存；<br/>在分界点交出全长特征"]
   end
 
-  subgraph Gate["2. 分界点截断与后半段 Consumer 层（第 n_prefill_layer .. N-1 层）"]
+  subgraph Gate["2. 分界点截断与后半段 Consumer 层"]
     direction LR
-    G1{"当前 Chunk 含<br/>末尾 134 个位置？"} -- "否（纯中间块）" --> G2["skip_yoco_layers = True<br/>后半段整段跳过！"]
-    G1 -- "是（含末尾窗口）" --> G3["截断保留末尾 134 个位置送入后半段层，<br/>经 lm_head 算出末尾 logits 并采样首 token"]
+    G1{"截断模式？"} -- "compact" --> G2["get_consumer_view()<br/>只保留末尾 keep_tokens；<br/>中间块至少留 1 个占位 token"]
+    G1 -- "mask" --> G3["行数不变，只把窗口外的可见域置空"]
+    G2 --> G4["后半段在缩短后的行上计算，<br/>末块经 lm_head 采样首 token"]
+    G3 --> G4
   end
 
   Producer --> Gate
 ```
 
 看图 7-1，这就是为什么：
-1. 在分块 Prefill（Chunked Prefill）跑一个 32K 的长 Prompt 时，前面十几个 chunk 连 Prompt 的倒数第 134 个位置都没摸到，`skip_yoco_layers` 为真（`deepseek.py` L195–L198），模型算完前半段 Producer 层就直接返回了，**后半段层一行代码都不用跑，直接省掉一半层的计算量**！
-2. 到了最后一个 chunk，也只需要把末尾 `keep_tokens = 134` 个 token 喂进后半段 Consumer 层，填满它的局部 SWA 窗口并算出最后一个位置的 logits 即可。
-3. 这也解释了第 2 章里为什么开启 YoCo 截断时必须关掉 `prompt_logprobs`——因为前面几千个 prompt token 压根就没进过后半段层和 `lm_head`，自然没有它们的 logprobs！
+1. 跑一个 32K 的长 Prompt 时，前面的中间 chunk 在 `compact` 模式下不会把整段历史送进后半段；后半段只处理保留窗口，中间块甚至只剩 1 个占位 token。旧代码里的 `skip_yoco_layers` 已经不存在，后半段层仍然会执行，只是行数被收短了。
+2. 最后一个 chunk 把末尾 `keep_tokens` 个位置送进 Consumer 层，填满局部 SWA 窗口并算出最后一个位置的 logits。
+3. 这也解释了第 2 章里为什么开启 YoCo 截断时必须关掉 `prompt_logprobs`——前面的 prompt token 没有可用的后半段 logits。
 
 ---
 
 ## 7.3 并行策略：为什么放弃 TP，选择 DP + CP + Wide-EP？
 
-查看 `ParallelConfig`（`deepinfer/config.py` L150–L180），你会发现一个惊人的事实：DeepInfer **只支持数据并行（DP）、上下文并行（CP）和专家并行（EP），完全没有张量并行（TP）**！
+查看 `ParallelConfig`（`deepinfer/config.py` L160–L183），你会发现一个惊人的事实：DeepInfer **只支持数据并行（DP）、上下文并行（CP）和专家并行（EP），完全没有张量并行（TP）**！
 
 为什么抛弃了传统大模型推理最常用的 TP？因为 TP 每跑一层注意力和 MLP 都要做两次跨卡 `AllReduce`，在 Decode 小批次下通信延迟极高。而 DeepSeek-V4.1-Flash 的 MLA 共享 KV 让单张卡就能轻松装下完整的注意力头，因此：
 
 - **注意力层走 DP（或处理超长上下文时配合镜像对称的 Mirror CP）**：每张卡跑自己独立的一批请求，拥有独立的 C++ 调度器和 KV Cache 池，卡间在注意力层零通信。
 - **MoE 专家层走 Wide-EP（大跨度专家并行）**：所有 DP 卡上的 token 在进入 MoE 层时，通过 `DeepEP` 一次性分发（dispatch）到对应的专家所在卡，算完分组矩阵乘（Grouped GEMM）后再合并（combine）回原卡。
 
-在 `v4_modules/mlp.py`（`DeepseekMoE.forward`，L490–L610）中，一层 MoE 的执行流包含两项极致的通信掩盖与融合优化：
+在 `v4_modules/mlp.py`（`DeepseekMoE.forward`，L571 起）中，一层 MoE 的执行流包含两项极致的通信掩盖与融合优化：
 
-```{.mermaid caption="图 7-2　单层 DeepseekMoE 在专家并行（EP）下的两条执行路径（v4_modules/mlp.py L490–L610）"}
+```{.mermaid caption="图 7-2　单层 DeepseekMoE 在专家并行（EP）下的两条执行路径（v4_modules/mlp.py L571 起）"}
 flowchart TB
   subgraph NormalPath["路径 A：标准重叠路径（计算与 DeepEP 通信并行掩盖）"]
     direction LR
@@ -99,9 +104,9 @@ flowchart TB
 
 1. **区分“逻辑专家”与“物理专家副本”**：
    假设模型原本有 $E = 16$ 个逻辑专家，分布在 $R = 4$ 张卡上。我们在显存里多开辟 $M = 4$ 个冗余槽位，使总物理专家槽位数达到 $E + M = 20$ 个（每张卡放 $20 / 4 = 5$ 个物理专家）。
-2. **第一步：给最忙的逻辑专家加副本（`rebalance_experts_global`，`eplb/policy.py` L73–L140）**：
-   统计过去一个滑动窗口（例如 100 步或 1000 步）内每个逻辑专家在每一步收到的 token 历史负载。一共做 $M$ 轮贪心选择：每一轮都挑出**“给它多加 1 个副本后，能让历史各步单副本峰值负载之和下降最多”**的那个热门逻辑专家，给它增发 1 个物理副本。当某个逻辑专家拥有 $c$ 个物理副本时，门控路由（Gate）会把发往它的 token 均匀拆成 $c$ 份。
-3. **第二步：把物理副本装进各张卡（`_batch_greedy_indices`，`eplb/policy.py` L12–L70）**：
+2. **第一步：给最忙的逻辑专家加副本（`eplb_replicate`，由 `schedule_experts` 在 `eplb/policy.py` L73 调用）**：
+   统计过去一个滑动窗口（例如 100 步或 1000 步）内每个逻辑专家在每一步收到的 token 历史负载。一共做 $M$ 轮贪心选择：每一轮都挑出**“给它多加 1 个副本后，能让历史各步单副本峰值负载之和下降最多”**的那个热门逻辑专家，给它增发 1 个物理副本。当某个逻辑专家拥有 $c$ 个物理副本时，门控路由（Gate）会把发往它的 token 均匀拆成 $c$ 份。旧函数名 `rebalance_experts_global` 已经不在当前源码里。
+3. **第二步：把物理副本装进各张卡（`_batch_greedy_indices`，`eplb/policy.py` L15 起）**：
    现在手里有 $E + M = 20$ 个物理副本，要把它们装进 $R = 4$ 个容量为 5 的篮子（Rank）里。算法先把所有物理副本按历史总负载从大到小排序（先放重石头，再塞小沙子），每放一个副本，都挑当前未满、且**放进去之后历史各步最忙卡负载之和（$\sum_t \max_r \text{load}_{t, r}$）最小**的那张卡！
 
 为什么 EPLB 的目标函数要看“历史每一步的最大值之和 $\sum_t \max_r \text{load}_{t, r}$”，而不是简单地看“窗口内的平均负载”？
@@ -111,13 +116,13 @@ flowchart TB
 
 ![图 7-3　EPLB 负载均衡效果对比：16 个逻辑专家在 4 张卡上，增加 4 个冗余副本并按步峰值贪心放置后，moe_lb（最慢卡/均值）从 1.38 降至 1.07（由 minidi/eplb.py 生成）](images/plots/ch07_eplb.png)
 
-在线上生产环境中（据官方 Q&A），Prefill 实例每卡配置 4 个冗余专家，统计窗口 100 步、每 1000 步通过 `eplb/shuffle.py`（基于 NCCL P2P 或单机 IPC 共享内存）重排一次权重，实测不均衡度 `moe_lb` 低至 **1.045~1.074**；Decode 实例每卡配置 1 个冗余专家，每 10,000 步重排一次，实测 `moe_lb = 1.090`。更细一点（官方 Q&A L95–L103）：Prefill 的 1.074 对应 EP4DP4、1.045 对应 EP2DP2，冗余专家数会向上取整，使专家总数是 `ep_size` 的整数倍；Decode 的统计窗口是 1,000 步，在 EP64 下每卡 1 个冗余专家取整后为每卡 7 个专家（不含共享专家）。官方 Q&A 同时说明 Wide-EP 能显著降低 MoE 专家部分每步的访存量，并在 `doc/images/wide_ep_decode_pareto.png` 给出了 EP8 与 EP64 的 decode 吞吐对比（L55–L59）。
+在线上生产环境中（据官方 Q&A），Prefill 实例每卡配置 4 个冗余专家，统计窗口 100 步、每 1000 步通过 `eplb/shuffle.py`（基于 NCCL P2P 或单机 IPC 共享内存）重排一次权重，实测不均衡度 `moe_lb` 低至 **1.045~1.074**；Decode 实例每卡配置 1 个冗余专家，每 10,000 步重排一次，实测 `moe_lb = 1.090`。更细一点（官方 Q&A L123–L131）：Prefill 的 1.074 对应 EP4DP4、1.045 对应 EP2DP2，冗余专家数会向上取整，使专家总数是 `ep_size` 的整数倍；Decode 的统计窗口是 1,000 步，在 EP64 下每卡 1 个冗余专家取整后为每卡 7 个专家（不含共享专家）。官方 Q&A 同时说明 Wide-EP 能显著降低 MoE 专家部分每步的访存量，并在 `doc/images/wide_ep_decode_pareto.png` 给出了 EP8 与 EP64 的 decode 吞吐对比（L59–L63）。
 
 ---
 
 ## 7.5 本章小结
 
 - **模型四层解耦**：参数容器对齐 HF 权重名，运行时适配器负责硬件重排与前向，张量算子与拓扑组装器各司其职。
-- **YoCo 双段架构**：以 `n_prefill_layer` 为界分为 Producer 与 Consumer，Prefill 时对不含末尾窗口的中间块直接跳过整个后半段层，对末尾块也只截断保留最后 134 个 token 送入后半段。
+- **YoCo 双段架构**：以 `n_prefill_layer` 为界分为 Producer 与 Consumer。`compact` 模式在分界处把后半段收成末尾 `keep_tokens` 行（README 推荐 140；中间块至少留 1 个占位 token），`mask` 模式不删行、只清空窗口外的可见域。
 - **无 TP 的并行哲学**：注意力层走 DP / Mirror CP，MoE 层走 Wide-EP，并通过限制共享专家 SM 数实现计算与通信掩盖，或在 NVLink 域内启用 Mega MoE 单核融合。
 - **EPLB 专家负载均衡**：通过历史步峰值贪心复制热门专家、错峰装箱放置物理副本，并定期在线热迁移专家权重，消除 MoE 跨卡通信的木桶效应。

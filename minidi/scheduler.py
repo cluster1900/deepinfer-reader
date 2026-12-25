@@ -1,14 +1,13 @@
 """调度器：prefill 步与 decode 步分开，按间隔尝试 prefill，decode 时块不够就抢占。
 
-对照 DeepInfer csrc/engine/scheduler.hpp（行号以 commit 8b16149 为准）：
-- _schedule (L275)：NORMAL 引擎每步只做一种：prompt 步或 decode 步；
-  decode_step 落在 prefill_attempt_interval 的倍数上才尝试 prefill，且 KV 使用率 <= 0.9（L80、L313）；
-- _schedule_prefill (L351)：从 waiting 队头取，遇到 LATER 就停（不跳过），超长则 IGNORED；
+对照 DeepInfer csrc/engine/scheduler.hpp（行号以 commit cdd32f0 为准）：
+- _schedule (L320)：NORMAL 引擎每步只做一种：prompt 步或 decode 步；
+- _schedule_prefill (L396)：从 waiting 队头取，遇到 LATER 就停（不跳过），超长则 IGNORED；
   token 预算不够时切 chunk，NORMAL 引擎切了 chunk 后本轮不再继续排；
-- _schedule_decode (L559)：running 按 output_len 降序排，从尾部（输出最短）开始排入，
+- _schedule_decode (L603)：running 按 output_len 降序排，从尾部（输出最短）开始排入，
   块不够时从头部（输出最长）开始抢占；
-- process_outputs (L872)：prefill 完成的请求在这里才进入 running；chunk 没跑完的放回 waiting 队头；
-- _check_stop (L1035)：EOS / 超过 max_model_len / 到达 max_tokens。
+- process_outputs (L958)：prefill 完成的请求在这里才进入 running；chunk 没跑完的放回 waiting 队头；
+- _check_stop (L1129)：EOS / 超过 max_model_len / 到达 max_tokens。
 多 DP rank 投票（ALL/ANY 点）单独放在 vote.py。
 """
 from __future__ import annotations
@@ -141,7 +140,7 @@ class Scheduler:
             if need <= self.bm.num_free():
                 if need > 0:
                     seq.block_table += self.bm.allocate(need)
-                elif need < 0:                     # 对应 _append_slot (L821-L825)：draft 被拒后回收多余尾块
+                elif need < 0:                     # 对应 _append_slot (L863)：draft 被拒后回收多余尾块
                     self.bm.free_blocks(seq.block_table[need:])
                     del seq.block_table[need:]
                 out.scheduled.append(seq)

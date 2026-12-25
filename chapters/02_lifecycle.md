@@ -8,14 +8,14 @@
 
 ## 2.1 阶段一：引擎启动（`LLM` 与 `LLMEngine.__init__`）
 
-当你写下 `llm = LLM(model="deepseek-ai/DeepSeek-V4.1-Flash-1017")` 时，入口类 `LLM.__init__`（`deepinfer/entrypoints/llm.py` L54–L87）负责组装 `EngineArgs` 并创建核心对象 `LLMEngine`。这里有两个非常关键的默认值差异：
+当你写下 `llm = LLM(model="deepseek-ai/DeepSeek-V4.1-Flash-1017")` 时，入口类 `LLM.__init__`（`deepinfer/entrypoints/llm.py` L54–L87）负责组装 `EngineArgs` 并创建核心对象 `LLMEngine`。抢占默认值现在是统一的：
 
-- **在线服务默认“抢占即终止”**：`EngineArgs.stop_preempted_request` 默认是 `True`（`engine/arg_utils.py` L40）。当显存块不够用时，被抢占的请求直接报错终止，返回 `finish_reason = "insufficient_system_resource"`。
-- **离线 `LLM` 默认“抢占后重算”**：`LLM.__init__` 用 `kwargs.setdefault("stop_preempted_request", False)`（L68）覆盖了这一行为，让离线批处理在显存吃紧时把请求退回等待队列重新 prefill，保证任务不丢（第 3 章会详解原因）。
+- **在线与离线都默认“抢占即终止”**：`EngineArgs.stop_preempted_request` 默认是 `True`（`engine/arg_utils.py` L40）；离线入口 `LLM.__init__` 也用 `kwargs.setdefault("stop_preempted_request", True)`（L68）保持这一行为。
+- **Python 配置强制打开该开关**：`SchedulerConfig` 在构造时断言 `stop_preempted_request` 必须为 `True`（`config.py` L224），注释写明 “Preemption recompute is disabled”。当显存块不够用时，被抢占的请求直接终止，返回 `finish_reason = "insufficient_system_resource"`。C++ `_preempt` 里仍保留重算分支，但当前 Python 入口不会把它打开（第 3 章会对照这段代码）。
 
-随后进入 `LLMEngine.__init__`（`deepinfer/engine/llm_engine.py` L155–L305），它按四个阶段完成初始化：
+随后进入 `LLMEngine.__init__`（`deepinfer/engine/llm_engine.py` L156–L307），它按四个阶段完成初始化：
 
-```{.mermaid caption="图 2-1　LLMEngine 启动的四个阶段（llm_engine.py L155–L305, L416–L458）"}
+```{.mermaid caption="图 2-1　LLMEngine 启动的四个阶段（llm_engine.py L156–L307, L439–L479）"}
 flowchart TB
   subgraph Row1["第一阶段：分词器、CP 子进程派生与显存容量探测"]
     direction LR
@@ -32,19 +32,19 @@ flowchart TB
 
 看着图 2-1，记住三个贯穿全书的关键设计：
 
-1. **进程怎么分？** 每个 DP（数据并行）rank 是一个完全独立的 `LLMEngine` 进程（离线脚本用 `examples/_launch.py` 的 `launch_dp` 启动）。在单个 DP 进程内部，只有开启 CP（上下文并行）时才会再派生子进程：`cp_rank = 0` 的 `Worker` 直接驻留在主进程里（称为 `driver_worker`），`cp_rank >= 1` 的 `Worker` 作为子进程通过 `cp_broadcast_object` 接收主进程广播的方法名与参数（`worker/base.py` L290–L302）。
-2. **为什么要两套 `BlockManager`？** `self.block_manager` 管理按 64 个 token 切块的分页 KV 池；而 `self.state_manager`（L265–L266）管理每条活跃请求独占一个槽位的定长状态池（SWA 滑动窗口、KV 压缩窗口等）。一条请求必须同时在两边拿到资源才能运行（详见第 4 章）。
-3. **为什么要卡一道“80% 容量闸门”？** 在 `_init_cache`（L445–L451）中，如果单条请求的最大长度 `runtime_max_model_len` 超过了 GPU 分页 KV 总容量的 80%，引擎直接抛 `ValueError` 拒绝启动。这是为了给并发请求和在途预留留出缓冲，避免单条超长请求把显存池彻底锁死（详见第 4、12 章）。
+1. **进程怎么分？** 每个 DP（数据并行）rank 是一个完全独立的 `LLMEngine` 进程（离线脚本用 `examples/_launch.py` 的 `launch_dp` 启动）。在单个 DP 进程内部，只有开启 CP（上下文并行）时才会再派生子进程：`cp_rank = 0` 的 `Worker` 直接驻留在主进程里（称为 `driver_worker`），`cp_rank >= 1` 的 `Worker` 作为子进程通过 `cp_broadcast_object` 接收主进程广播的方法名与参数（`worker/base.py` L121–L125、L317–L328）。
+2. **为什么要两套 `BlockManager`？** `self.block_manager` 管理按 128 个 token 切块的分页 KV 池；而 `self.state_manager`（L266–L267）管理每条活跃请求独占一个槽位的定长状态池（SWA 滑动窗口、KV 压缩窗口等）。一条请求必须同时在两边拿到资源才能运行（详见第 4 章）。
+3. **为什么要卡一道“80% 容量闸门”？** 在 `_init_cache`（L468–L474）中，如果单条请求的最大长度 `runtime_max_model_len` 超过了 GPU 分页 KV 总容量的 80%，引擎直接抛 `ValueError` 拒绝启动。这是为了给并发请求和在途预留留出缓冲，避免单条超长请求把显存池彻底锁死（详见第 4、12 章）。
 
 ---
 
 ## 2.2 阶段二：请求入队与状态机（`add_request`）
 
-当调用 `llm.generate(prompts, sampling_params)` 时，每条 prompt 会经过分词后送入 `LLMEngine.add_request`（`llm_engine.py` L472–L631）。在真正进入 C++ 调度器之前，Python 层先做一轮安检与预处理：
+当调用 `llm.generate(prompts, sampling_params)` 时，每条 prompt 会经过分词后送入 `LLMEngine.add_request`（`llm_engine.py` L495–L657）。在真正进入 C++ 调度器之前，Python 层先做一轮安检与预处理：
 
-- **合法性校验**：若 prompt 为空则抛 `ValueError`（L553）；若存在越界的 token ID，则打印错误日志并**直接丢弃该请求（返回 `None`）**，防止单个脏请求搞崩整个批次（L580–L589）。
-- **YoCo 与 `prompt_logprobs` 互斥**：如果开启了 YoCo 预填充截断（第 7 章），前面的历史 token 在后半段层根本不会算 logits，因此强制关闭 `prompt_logprobs` 并告警（L529–L538）。
-- **结构化输出（SO）异步编译**：如果请求带了 JSON Schema 或正则约束（`so_args`），它**不会立刻进入调度器**，而是先提交给后台线程池 `so_matcher_builder.submit(seq, so_args, _enqueue)` 编译语法状态机，编译完成后才通过回调 `_enqueue` 调用 `scheduler.add_sequence`（L606–L631）。这也是官方 Q&A 强调的“编译与推理解耦”。
+- **合法性校验**：若 prompt 为空则抛 `ValueError`（L576）；若存在越界的 token ID，则打印错误日志并**直接丢弃该请求（返回 `None`）**，防止单个脏请求搞崩整个批次（L606–L613）。
+- **YoCo 与 `prompt_logprobs` 互斥**：如果开启了 YoCo 预填充截断（第 7 章），前面的历史 token 在后半段层根本不会算出可用的 logits，因此强制关闭 `prompt_logprobs` 并告警（L552–L560）。
+- **结构化输出（SO）异步编译**：如果请求带了 JSON Schema 或正则约束（`so_args`），它**不会立刻进入调度器**，而是先提交给后台线程池 `so_matcher_builder.submit(seq, sampling_params.so_args, _enqueue)` 编译语法状态机，编译完成后才通过回调 `_enqueue` 调用 `scheduler.add_sequence`（L630–L656）。这也是官方 Q&A 强调的“编译与推理解耦”。
 
 一旦进入 C++ 侧，每条请求都被封装为一个 `Sequence` 对象（`csrc/engine/sequence.hpp`），其一生在以下状态之间流转：
 
@@ -71,13 +71,13 @@ flowchart LR
   Active --> Term
 ```
 
-注意一个小细节：`SequenceStatus` 枚举里虽然定义了 `SWAPPED = 2`，但全仓没有任何代码会把状态设成 `SWAPPED`——DeepInfer 移除了把 KV 换出到 CPU 内存的慢路径，显存不足时要么直接终止（线上），要么丢弃 KV 重新 prefill（离线）。C++ 判断请求是否结束只需一行：`status >= SequenceStatus::FINISHED_STOPPED`（L44）。
+注意一个小细节：`SequenceStatus` 枚举里虽然定义了 `SWAPPED = 2`，但全仓没有任何代码会把状态设成 `SWAPPED`——DeepInfer 移除了把 KV 换出到 CPU 内存的慢路径。当前生产配置下，显存不足时被抢占的请求直接终止；C++ 仍保留把请求打回 `WAITING` 重算的分支，供测试或教学对照。C++ 判断请求是否结束只需一行：`status >= SequenceStatus::FINISHED_STOPPED`（L44）。
 
 ---
 
 ## 2.3 阶段三：一步之内发生了什么（`LLMEngine.step`）
 
-请求入队后，`LLM._run_engine`（`llm.py` L168–L194）在一个循环里不断调用 `LLMEngine.step()`，直到所有请求结束。一步之内的跨层调用顺序如下：
+请求入队后，`LLM._run_engine`（`llm.py` L170–L197）在一个循环里不断调用 `LLMEngine.step()`，直到所有请求结束；队列空了之后还会再调一次 `flush_inflight_reqs()`，把 ZOS 延后的最后一步输出收干净。一步之内的跨层调用顺序如下：
 
 ```{.mermaid caption="图 2-3　LLMEngine.step() 的单步调用时序（同步模式；异步重叠机制见第 5 章）"}
 sequenceDiagram
@@ -100,7 +100,7 @@ sequenceDiagram
 
 这里有一个极其精妙的工程技巧——**趁 GPU 忙的时候干 CPU 杂活（`pre_sampler_sync` 与 `DeferredRelease`）**：
 
-在图 2-3 的第 2 步，Worker 向 GPU 发射了采样 kernel，随后必须等 GPU 把采样出的 token ID 拷回 CPU 内存才能做第 4 步 `post_process`。在等待 GPU 的这段空档里，Worker 立刻回调引擎的 `pre_sampler_sync()`（`worker.py` L162–L165，`llm_engine.py` L971–L982），一口气干完三件 CPU 杂活：
+在图 2-3 的第 2 步，Worker 向 GPU 发射了采样 kernel，随后必须等 GPU 把采样出的 token ID 拷回 CPU 内存才能做第 4 步 `post_process`。在等待 GPU 的这段空档里，Worker 立刻回调引擎的 `pre_sampler_sync()`（`worker.py` L165–L168，`llm_engine.py` L859–L875），一口气干完三件 CPU 杂活：
 
 1. 调用 `deferred_release.release()`：把**上一步**产出的 `SequenceMetadata`、`RequestOutput` 对象归还对象池，解除 fork 块的临时引用；
 2. 对已结束的请求执行 `finalize_seq`（真正调用 `free_seq` 归还 KV 块与 State 槽）；
@@ -125,9 +125,9 @@ $$\text{cache.num\_tokens} = \text{seq.get\_len()} - 1$$
 
 为什么？因为上一步刚在 GPU 上采样出来的那个最新 token（`last_output_token`），虽然已经被追加到了 `seq.input.tokens` 的末尾（所以 `get_len()` 增加了 1），但它**还没有作为输入送进模型跑过前向**，它的 K 和 V 还没有算出来！要等到下一步 decode 把它喂进模型，它的 KV 才会被写进缓存。
 
-理解了这个“永远差 1”的不变量，再看 `Scheduler::process_outputs`（`scheduler.hpp` L872–L1022）是怎么更新账本的，就会豁然开朗：
+理解了这个“永远差 1”的不变量，再看 `Scheduler::process_outputs`（`scheduler.hpp` L958–L1127）是怎么更新账本的，就会豁然开朗：
 
-```{.mermaid caption="图 2-4　process_outputs 对单条请求的账本更新流程（scheduler.hpp L898–L1016）"}
+```{.mermaid caption="图 2-4　process_outputs 对单条请求的账本更新流程（scheduler.hpp L994–L1114）"}
 flowchart TB
   subgraph Row1["第一阶段：在途结算、异常拦截与乐观推进（advance_optimistically）"]
     direction LR
@@ -148,13 +148,13 @@ flowchart TB
    - 假设 prompt 长度是 $10$（`get_len() = 10`，`num_tokens = 0`），一步跑完（`seqlen_q = 10`）。
    - 执行 `advance_optimistically(10)` 后，`num_tokens` 变成 $10$。
    - 随后把模型采样出的第 1 个输出 token 追加到序列末尾，`get_len()` 变成 $11$。
-   - 此时不需要额外修正，天然满足 $\text{num\_tokens} (10) = \text{get\_len()} (11) - 1$！同时请求在这时才正式加入 `running` 队列（L927）。
+   - 此时不需要额外修正，天然满足 $\text{num\_tokens} (10) = \text{get\_len()} (11) - 1$！同时请求在这时才正式加入 `running` 队列。
 2. **带投机解码的 Decode 步**：
    - 进入本步前，`get_len() = 11`，`num_tokens = 10`（第 11 个 token 还没进过模型），外加 $5$ 个候选草稿 token。
    - 本步模型一共前向验证了 `seqlen_q = 1 + 5 = 6` 个 token（1 个主输入 + 5 个草稿）。
-   - 执行 `advance_optimistically(6)`（`sequence.hpp` L216）：先把推进前的 `previous_num_tokens = 10` 存起来，再把 `num_tokens` 乐观地加到 $10 + 6 = 16$。
+   - 执行 `advance_optimistically(6)`（`sequence.hpp` L217）：先把推进前的 `previous_num_tokens = 10` 存起来，再把 `num_tokens` 乐观地加到 $10 + 6 = 16$。
    - 假设验证结果是：**5 个草稿里接受了前 2 个，再加上模型顺带采出的 1 个新 token，一共往序列里追加了 `token_cnt = 3` 个新 token**。此时 `get_len()` 从 $11$ 涨到了 $11 + 3 = 14$。
-   - 后面 3 个被拒绝的草稿虽然在刚才的前向里写进了 KV 块，但它们是废数据！于是最后调用 `commit_processed_tokens(3)`（`sequence.hpp` L220）：
+   - 后面 3 个被拒绝的草稿虽然在刚才的前向里写进了 KV 块，但它们是废数据！于是最后调用 `commit_processed_tokens(3)`（`sequence.hpp` L222）：
      $$\text{num\_tokens} = \text{previous\_num\_tokens} (10) + \text{token\_cnt} (3) = 13$$
    - 看！$\text{num\_tokens} (13) = \text{get\_len()} (14) - 1$ 再次完美成立，被拒绝的那 3 个草稿写过的 KV 槽位不需要清零，下一步直接从位置 13 开始覆盖即可！
 

@@ -86,9 +86,9 @@ That is why a single `paged_forward` function effortlessly handles every stage i
 
 ## 10.3 The Five-Step Main Loop of `Engine.step()`
 
-With `TinyLM.paged_forward` in place, we can write the five-step loop in `minidi/engine.py` (L53–L92) that is completely isomorphic to `LLMEngine.step()` from Chapter 2:
+With `TinyLM.paged_forward` in place, we can write the five-step loop in `minidi/engine.py` (L72–L107) that is completely isomorphic to `LLMEngine.step()` from Chapter 2:
 
-```{.mermaid caption="Figure 10-1  The five-step closed loop of Engine.step() in the minidi synchronous engine (minidi/engine.py L53–L92)"}
+```{.mermaid caption="Figure 10-1  The five-step closed loop of Engine.step() in the minidi synchronous engine (minidi/engine.py L72–L107)"}
 flowchart TB
   subgraph Row1["Phase 1: Scheduling Decision, Flat Batch Assembly, and Paged Forward Pass"]
     direction LR

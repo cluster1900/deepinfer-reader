@@ -1,6 +1,6 @@
 # 第 13 章　手写零开销异步调度（`ZOSEngine`）：超前盲调与在途抢占
 
-在第 5 章里，我们读了 DeepInfer `Worker.execute_model_step`（`worker.py` L89–L189）的四阶段异步流水线。当时你可能会想：“在 CPU 上又没有真正的 GPU 异步流，怎么复现和验证 ZOS 的逻辑？”
+在第 5 章里，我们读了 DeepInfer `Worker.execute_model_step`（`worker.py` L90–L197）的四阶段异步流水线。当时你可能会想：“在 CPU 上又没有真正的 GPU 异步流，怎么复现和验证 ZOS 的逻辑？”
 
 答案非常简单：异步调度之所以复杂，本质原因不是硬件并发，而是**信息延迟**——即 **CPU 在执行 `schedule(N+1)` 的那一刻，绝对不允许偷看第 $N$ 步的采样结果**！
 
@@ -46,7 +46,7 @@ class ZOSEngine(Engine):
             sampled[seq.seq_id] = sample(logits[off + q - 1], seq, start + q)
             off += q
 
-        # 阶段 4：Prefill 步当场落账；Decode 步记入 self.prev 留到下一步的阶段 2 处理！
+        # 阶段 4：教学版 Prefill 当场落账；Decode 记入 self.prev。生产代码在 ZOS 下 Prefill 与 Decode 都延后。
         if out.prompt_run:
             toks = [[sampled[s.seq_id]] if s.num_cached + q >= s.get_len() else []
                     for s, q in zip(out.scheduled, out.seqlens_q)]
@@ -79,7 +79,7 @@ for s in out.scheduled:
 
 然而，当我们跑 `test_zos_matches_sync` 的小块池随机测试时，程序突然报错：**某条请求的 `inflight` 变成了 `-1`，紧接着在下一步写 KV 时位置倒退了 1 格，输出彻底乱套！**
 
-我们顺着日志把犯罪现场画出来，一下就看懂了 DeepInfer `scheduler.hpp` L917–L925 那段看似古怪的代码究竟在防什么：
+我们顺着日志把犯罪现场画出来，一下就看懂了 DeepInfer `scheduler.hpp` L1013 那段看似古怪的代码究竟在防什么：
 
 ```{.mermaid caption="图 13-1　在途请求（In-Flight Sequence）在下一轮调度时遭遇抢占的时序冲突与修复"}
 sequenceDiagram
@@ -100,13 +100,13 @@ sequenceDiagram
 2. 紧接着第 $N+1$ 步一上来先跑 `schedule(N+1)`。很不巧，这一步物理块不够用了，双指针抢占算法正好把请求 A 给抢占了！`_preempt(A)` 调用了 `A.reset_for_recompute()`，当场把 `A.inflight` 重置成了 `0`，把 A 的物理块全退了，状态改回 `Status.WAITING` 塞回了等待队列。
 3. 随后到了第 $N+1$ 步的阶段 2，`_post_process(prev)` 拿着第 $N$ 步的旧名单 `out.scheduled`（里面还有请求 A！）来结账了：
    - 如果不检查 `if s.inflight > 0:` 就闭着眼睛减 1，`A.inflight` 就会从 `0` 变成 `-1`！
-   - 如果 `process_outputs` 不检查 `if not out.prompt_run and seq.status == Status.WAITING: continue`，就会把第 $N$ 步算出来的那个已经作废的 token 硬塞进正在 `waiting` 里等重算的请求 A 肚子里，还会把 `A.num_cached` 改成 `len - 1`（而此时 A 的块表其实是空的！），下一步当场崩溃！
+   - 如果 `process_outputs` 不检查 `if seq.status == Status.WAITING and not seq.block_table: continue`，就会把第 $N$ 步算出来的那个已经作废的 token 硬塞进正在 `waiting` 里等重算的请求 A 肚子里，还会把 `A.num_cached` 改成 `len - 1`（而此时 A 的块表其实是空的！），下一步当场崩溃！
 
-把这两道护栏（`minidi/zos.py` L30–L31 与 `minidi/scheduler.py` L177–L178）加上之后，再回头看第 5 章读过的 `csrc/engine/scheduler.hpp` L917–L925：
+把这两道护栏（`minidi/zos.py` L30–L31 与 `minidi/scheduler.py` L179–L180）加上之后，再回头看第 5 章读过的 `csrc/engine/scheduler.hpp` L1013：
 
 ```cpp
-if (!prompt_run && seq.status == SequenceStatus::WAITING) {
-    // 注释：本步 decode 在途期间该请求已被抢占退回 waiting，输出直接丢弃
+if (seq.schedule.status == SequenceStatus::WAITING && seq.cache.block_table.empty()) {
+    // 在途期间被抢占重算：块表已空，本步输出直接丢弃
     continue;
 }
 ```
@@ -117,7 +117,7 @@ if (!prompt_run && seq.status == SequenceStatus::WAITING) {
 
 ## 13.3 收尾冲洗（`flush_inflight_reqs`）与完整验证
 
-当所有请求都跑完、`scheduler.has_unfinished()` 变成 `False` 退出主循环时，别忘了 `self.prev` 黑盒子里还装着**最后一步**尚未落账的采样结果！因此，`ZOSEngine.generate`（`minidi/zos.py` L74）在循环退出后必须最后调一次 `self._post_process(self.prev)`——这与 DeepInfer `LLM._run_engine` 在循环末尾调用 `flush_inflight_reqs()`（`llm.py` L184）完全对应。
+当所有请求都跑完、`scheduler.has_unfinished()` 变成 `False` 退出主循环时，别忘了 `self.prev` 黑盒子里还装着**最后一步**尚未落账的采样结果！因此，`ZOSEngine.generate`（`minidi/zos.py` L74）在循环退出后必须最后调一次 `self._post_process(self.prev)`——这与 DeepInfer `LLM._run_engine` 在循环末尾调用 `flush_inflight_reqs()`（`llm.py` L180）完全对应。
 
 在 `tests/test_engine.py::test_zos_matches_sync` 中，我们用 20 组不同的随机种子、紧凑的物理块池（14~39 块，高频触发抢占）和随机 EOS 跑对比测试：
 1. 断言 `ZOSEngine` 与同步 `Engine` 生成的所有序列逐 token 100% 相等；

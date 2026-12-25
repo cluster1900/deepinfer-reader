@@ -1,6 +1,6 @@
 # Chapter 16  From a CPU Pedagogical Engine to a Production GPU System
 
-Congratulations! By reaching this point, you have both dissected the internal architecture of DeepInfer's 60,000-line production codebase in Part I and built `minidi` from scratch in under 900 lines of Python + NumPy in Part II—complete with paged KV caching, chunked Prefill, two-pointer preemption, zero-overhead asynchronous scheduling (ZOS), lossless speculative decoding, variable-length verification, SWA ring buffers, and EPLB load balancing.
+Congratulations! By reaching this point, you have both dissected the internal architecture of DeepInfer's roughly 69,000-line production codebase in Part I and built `minidi` from scratch in under 900 lines of Python + NumPy in Part II—complete with paged KV caching, chunked Prefill, two-pointer preemption, zero-overhead asynchronous scheduling (ZOS), lossless speculative decoding, variable-length verification, SWA ring buffers, and EPLB load balancing.
 
 In this final chapter of the book, let's answer a practical engineering question: **If we want to evolve our `minidi` engine step by step into a high-performance inference framework running on real GPUs, what engineering chasms do we need to cross along the way?**
 
@@ -13,8 +13,8 @@ First, let's align every module of `minidi` against DeepInfer's production imple
 | System Layer | `minidi` (CPU Pedagogical Implementation) | DeepInfer (Production GPU Implementation) | Key Engineering Leap |
 | --- | --- | --- | --- |
 | **1. Model & Attention** | `TinyLM`: single-layer, single-head `float64` NumPy matmul + explicit mask | `DeepseekForCausalLM`: MLA single-head compressed KV + sparse Top-$k$ index + SWA + YoCo + mHC + MoE | Upgrade from explicit KV gather to in-kernel block-table addressing via `FlashMLA` and `DeepSelect` |
-| **2. Dual Memory Pools** | `PagedKV` (4 tokens/block) + `SWARing` ($W+\text{nextn}$ slots) | `CacheEngine`: paged block pool (128 tokens/block, MXFP8 528B / FP4 288B) + fixed-length State pool (SWA 134 slots + compression state Ring) | Introduce online FP8 / FP4 quantized storage and asynchronous state snapshot persistence across 128-token boundaries |
-| **3. Scheduler Core** | `minidi/scheduler.py` (206 lines of pure Python) | `csrc/engine/scheduler.hpp` (1,329 lines of C++, exposed via pybind11 with GIL released) | Lower hot loops and block-table mutations into C++, paired with dual locks (`state` + `block`) for background concurrency |
+| **2. Dual Memory Pools** | `PagedKV` (4 tokens/block) + `SWARing` ($W+\text{nextn}$ slots) | `CacheEngine`: paged block pool (128 tokens/block, MXFP8 528B / FP4 288B) + fixed-length State pool (SWA 144 slots + compression state Ring) | Introduce online FP8 / FP4 quantized storage and asynchronous state snapshot persistence across 128-token boundaries |
+| **3. Scheduler Core** | `minidi/scheduler.py` (205 lines of pure Python) | `csrc/engine/scheduler.hpp` (1,431 lines of C++, exposed via pybind11 with GIL released) | Lower hot loops and block-table mutations into C++, paired with dual locks (`state` + `block`) for background concurrency |
 | **4. Async Pipeline** | `ZOSEngine`: isolates information flow via `self.prev` black box, simulates `remap` with a dict | `Worker.execute_model_step` + `zos.cpp` + `compute_seqlens_k_zos` + `forbid_cuda_sync` | Replace CPU copies with pinned memory, CUDA Events, and in-place GPU tensor wiring |
 | **5. Kernel Launch Overhead** | None (direct NumPy execution) | `CudaGraphRunner` + `DFlashCudaGraphRunner` (captured at discrete `total_q` buckets) | Capture thousands of tiny kernel launches into static CUDA Graphs to eliminate CPU launch bottlenecks |
 | **6. Speculative & Varlen Verification** | Noisy `TinyLM` draft proposer + greedy `schedule_varlen` | `DFlash` parallel feature extraction + Markov head sampling + `ConfidenceHead` + GPU-side `seqlens_q` reallocation | CPU uses step $N-2$ confidences to pick the total graph bucket; GPU uses step $N-1$ confidences to reallocate per-request quotas in place |
@@ -48,7 +48,7 @@ Once you complete the first four milestones, you will have in your hands a moder
 
 ## 16.3 Three Tips for Re-Reading the DeepInfer Source Code
 
-When you close this book and open the DeepInfer repository again, you will find that those 60,000 lines of once-daunting code now form a crystal-clear map:
+When you close this book and open the DeepInfer repository again, you will find that those roughly 69,000 lines of once-daunting code now form a crystal-clear map:
 
 1. **Follow the two trunk files first**:
    For the control plane, always start from `csrc/engine/scheduler.hpp`; for the execution plane, always start from `execute_model_step` in `deepinfer/worker/worker.py`. Together, these two files total fewer than 1,600 lines, yet they serve as the central hub connecting every subsystem.
