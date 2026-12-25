@@ -1,6 +1,6 @@
 # Chapter 13  Building Zero-Overhead Asynchronous Scheduling (`ZOSEngine`): Blind Lookahead Scheduling and In-Flight Preemption
 
-In Chapter 5, we walked through the four-stage asynchronous pipeline of DeepInfer's `Worker.execute_model_step` (`worker.py` L89–L189). At the time, you might have wondered: "Without real asynchronous GPU streams on a CPU, how can we reproduce and verify the logic of ZOS?"
+In Chapter 5, we walked through the four-stage asynchronous pipeline of DeepInfer's `Worker.execute_model_step` (`worker.py` L90–L197). At the time, you might have wondered: "Without real asynchronous GPU streams on a CPU, how can we reproduce and verify the logic of ZOS?"
 
 The answer is remarkably simple: what makes asynchronous scheduling tricky is not hardware concurrency per se, but **information delay**—specifically, **at the exact moment the CPU executes `schedule(N+1)`, it is strictly forbidden from peeking at the sampling results of step $N$**!
 
@@ -46,7 +46,7 @@ class ZOSEngine(Engine):
             sampled[seq.seq_id] = sample(logits[off + q - 1], seq, start + q)
             off += q
 
-        # Stage 4: Commit Prefill steps immediately; for Decode steps, save into self.prev to be settled in Stage 2 of the next step!
+        # Stage 4: the teaching engine commits Prefill immediately and defers Decode. Production ZOS defers both.
         if out.prompt_run:
             toks = [[sampled[s.seq_id]] if s.num_cached + q >= s.get_len() else []
                     for s, q in zip(out.scheduled, out.seqlens_q)]
@@ -79,7 +79,7 @@ Looks completely bulletproof, right? At the end of the previous step we did `s.i
 
 Yet when we ran randomized small-block-pool tests in `test_zos_matches_sync`, the test suddenly crashed: **for one request, `inflight` became `-1`, causing its KV write position on the following step to move backward by 1 slot and corrupting the output!**
 
-Tracing the logs and reconstructing the crime scene immediately revealed what that seemingly peculiar guard in DeepInfer's `scheduler.hpp` L917–L925 is actually protecting against:
+Tracing the logs and reconstructing the crime scene immediately revealed what that seemingly peculiar guard in DeepInfer's `scheduler.hpp` L1013 is actually protecting against:
 
 ```{.mermaid caption="Figure 13-1  Timing conflict and fix when an in-flight sequence is preempted during the next scheduling step"}
 sequenceDiagram
@@ -100,13 +100,13 @@ Look at steps 4 and 5 in Figure 13-1:
 2. Step $N+1$ begins by immediately running `schedule(N+1)`. Unluckily, physical blocks run short on this step, and the two-pointer preemption algorithm picks Request A for preemption! `_preempt(A)` calls `A.reset_for_recompute()`, which immediately resets `A.inflight` to `0`, frees all of A's physical blocks, sets its status back to `Status.WAITING`, and pushes it back into the waiting queue.
 3. Next, in Stage 2 of step $N+1$, `_post_process(prev)` arrives to settle the ledger using step $N$'s old schedule list `out.scheduled` (which still contains Request A!):
    - If we blindly decrement by 1 without checking `if s.inflight > 0:`, `A.inflight` drops from `0` to `-1`!
-   - If `process_outputs` does not check `if not out.prompt_run and seq.status == Status.WAITING: continue`, it will force-feed the now-invalid token from step $N$ into Request A (which is sitting in `waiting` awaiting recomputation) and set `A.num_cached` to `len - 1` (even though A's block table is now completely empty!), crashing on the very next step!
+   - If `process_outputs` does not check `if seq.status == Status.WAITING and not seq.block_table: continue`, it will force-feed the now-invalid token from step $N$ into Request A (which is sitting in `waiting` awaiting recomputation) and set `A.num_cached` to `len - 1` (even though A's block table is now completely empty!), crashing on the very next step!
 
-After adding those two guardrails (`minidi/zos.py` L30–L31 and `minidi/scheduler.py` L177–L178), look back at `csrc/engine/scheduler.hpp` L917–L925 from Chapter 5:
+After adding those two guardrails (`minidi/zos.py` L30–L31 and `minidi/scheduler.py` L179–L180), look back at `csrc/engine/scheduler.hpp` L1013 from Chapter 5:
 
 ```cpp
-if (!prompt_run && seq.status == SequenceStatus::WAITING) {
-    // Note: During this in-flight decode step, the sequence was preempted back to waiting; discard its output directly
+if (seq.schedule.status == SequenceStatus::WAITING && seq.cache.block_table.empty()) {
+    // Preempted for recompute while in flight: the block table is empty, so discard this step
     continue;
 }
 ```
@@ -117,7 +117,7 @@ That "Aha! The DeepSeek engineers wrote this exact `if` because they stepped int
 
 ## 13.3 Final Drain (`flush_inflight_reqs`) and Full Verification
 
-When all requests have finished and `scheduler.has_unfinished()` becomes `False` to exit the main loop, don't forget that the `self.prev` black box is still holding the uncommitted sampling results from the **very last step**! Therefore, `ZOSEngine.generate` (`minidi/zos.py` L74) must make one final call to `self._post_process(self.prev)` after exiting the loop—matching DeepInfer's call to `flush_inflight_reqs()` at the end of `LLM._run_engine` (`llm.py` L184).
+When all requests have finished and `scheduler.has_unfinished()` becomes `False` to exit the main loop, don't forget that the `self.prev` black box is still holding the uncommitted sampling results from the **very last step**! Therefore, `ZOSEngine.generate` (`minidi/zos.py` L74) must make one final call to `self._post_process(self.prev)` after exiting the loop—matching DeepInfer's call to `flush_inflight_reqs()` at the end of `LLM._run_engine` (`llm.py` L180).
 
 In `tests/test_engine.py::test_zos_matches_sync`, we run comparison tests across 20 random seeds with tight physical block pools (14–39 blocks, triggering frequent preemptions) and random EOS tokens:
 1. Assert that all sequences generated by `ZOSEngine` and the synchronous `Engine` are 100% identical token for token;

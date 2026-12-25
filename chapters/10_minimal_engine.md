@@ -86,9 +86,9 @@ def paged_forward(self, kv: PagedKV, batch: list[tuple[list[int], int, list[int]
 
 ## 10.3 `Engine.step()` 的五步主循环
 
-有了 `TinyLM.paged_forward`，我们就可以在 `minidi/engine.py`（L53–L92）里写出与第 2 章 `LLMEngine.step()` 完全同构的五步循环：
+有了 `TinyLM.paged_forward`，我们就可以在 `minidi/engine.py`（L72–L107）里写出与第 2 章 `LLMEngine.step()` 完全同构的五步循环：
 
-```{.mermaid caption="图 10-1　minidi 同步引擎 Engine.step() 的五步闭环（minidi/engine.py L53–L92）"}
+```{.mermaid caption="图 10-1　minidi 同步引擎 Engine.step() 的五步闭环（minidi/engine.py L72–L107）"}
 flowchart TB
   subgraph Row1["第一阶段：调度拍板、组装扁平批次与分页前向"]
     direction LR

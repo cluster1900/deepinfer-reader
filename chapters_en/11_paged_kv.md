@@ -27,7 +27,7 @@ Expressing this mapping as vectorized NumPy code, `PagedKV` (`minidi/model.py` L
 
 ```python
 class PagedKV:
-    """Paged KV pool: physical block 0 is permanently reserved (matching DeepInfer block_manager.hpp L27)."""
+    """Paged KV pool: physical block 0 is permanently reserved (matching DeepInfer block_allocator.hpp L7)."""
     def __init__(self, num_blocks: int, block_size: int, dim: int):
         self.block_size = block_size
         self.k = np.zeros((num_blocks, block_size, dim))
@@ -95,7 +95,7 @@ If you omit either of the last two terms, the moment a sequence's length lands o
 
 ## 11.4 Real-World War Story: Why Missing the 80% Capacity Gate Causes a Deadlock
 
-When reading `LLMEngine._init_cache` (`llm_engine.py` L445–L451) in Chapter 2, we saw a short check: if `runtime_max_model_len > block_size * num_gpu_blocks * 0.8`, the engine refuses to start. At the time, you might have wondered: "Shouldn't a single request be fine as long as it doesn't exceed 100% of available blocks? Why cap it at **80% (`0.8`)**?"
+When reading `LLMEngine._init_cache` (`llm_engine.py` L468–L474) in Chapter 2, we saw a short check: if `runtime_max_model_len > block_size * num_gpu_blocks * 0.8`, the engine refuses to start. At the time, you might have wondered: "Shouldn't a single request be fine as long as it doesn't exceed 100% of available blocks? Why cap it at **80% (`0.8`)**?"
 
 When we first wrote `minidi`, we didn't include that 80% gate either. Then, during randomized stress testing, the engine **froze in an infinite loop** under a specific parameter combination! Reconstructing that exact crime scene makes the interplay between the `0.8` capacity gate and the `0.9` watermark immediately obvious:
 
@@ -111,9 +111,9 @@ flowchart TB
   Trap --> Dead
 ```
 
-Look at Figure 11-2! Because DeepInfer allocates **all physical blocks required by the entire prompt up front** when scheduling the **first chunk** of a Chunked Prefill (`scheduler.hpp` L518–L520), if a single request consumes 95% of the block pool in one gulp, then as soon as its first chunk finishes, KV cache utilization has already breached `PREFILL_WATERMARK = 0.9` (the 90% watermark)! On the very next step, the scheduler sees "KV utilization > 0.9, Prefill forbidden" and refuses to call `_schedule_prefill()`. Meanwhile, the half-prefilled request holding 95% of the memory blocks sits stranded at the head of `waiting` waiting for its second chunk—it can never enter `running`, and it can never free its blocks!
+Look at Figure 11-2! Because DeepInfer allocates **all physical blocks required by the entire prompt up front** when scheduling the **first chunk** of a Chunked Prefill (`scheduler.hpp` L563–L565), if a single request consumes 95% of the block pool in one gulp, then as soon as its first chunk finishes, KV cache utilization has already breached `PREFILL_WATERMARK = 0.9` (the 90% watermark)! On the very next step, the scheduler sees "KV utilization > 0.9, Prefill forbidden" and refuses to call `_schedule_prefill()`. Meanwhile, the half-prefilled request holding 95% of the memory blocks sits stranded at the head of `waiting` waiting for its second chunk—it can never enter `running`, and it can never free its blocks!
 
-Once we added DeepInfer's 80% capacity gate (`minidi/engine.py` L43–L46):
+Once we added DeepInfer's 80% capacity gate (`minidi/engine.py` L42–L45):
 
 ```python
 max_seq_len = int(block_size * num_blocks * 0.8)

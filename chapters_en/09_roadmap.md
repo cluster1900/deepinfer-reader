@@ -51,7 +51,7 @@ The code size of each stage and the DeepInfer counterparts they replicate are su
 | --- | --- | --- | --- | --- |
 | **Stage 1** | `model.py` (`TinyLM`) + `engine.py` | 93 + 134 lines | `models/deepseek.py` · `engine/llm_engine.py` | Chapter 10 |
 | **Stage 2** | `blocks.py` + `sequence.py` | 61 + 81 lines | `csrc/engine/block_manager.hpp` · `sequence.hpp` | Chapter 11 |
-| **Stages 3–4** | `scheduler.py` | 206 lines | `csrc/engine/scheduler.hpp` (chunking, two-pointer preemption, shrinking) | Chapter 12 |
+| **Stages 3–4** | `scheduler.py` | 205 lines | `csrc/engine/scheduler.hpp` (chunking, two-pointer preemption, shrinking) | Chapter 12 |
 | **Stage 5** | `zos.py` (`ZOSEngine`) | 105 lines | `worker/worker.py` · `csrc/engine/zos.cpp` | Chapter 13 |
 | **Stage 6** | `varlen.py` + `engine.py` (speculative branch) | 56 lines | `layers/sampler.py` · `csrc/engine/mtp_varlen.hpp` | Chapter 14 |
 | **Stage 7** | `swa.py` + `eplb.py` + `vote.py` | 44 + 61 + 25 lines | `cache_engine.py` · `eplb/policy.py` · `scheduler.hpp` | Chapter 15 |

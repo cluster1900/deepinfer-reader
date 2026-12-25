@@ -142,7 +142,7 @@ def downloads_snippet(path, lang="zh", prefix=""):
     if lang == "en":
         html = (
             '<div class="downloads">'
-            '<span>📚 <b>DeepInfer Source Code Walkthrough &amp; From 0 to 1</b> (Verified line-by-line against commit <code>8b16149</code> · Companion CPU engine <code>minidi</code>)</span>'
+            '<span>📚 <b>DeepInfer Source Code Walkthrough &amp; From 0 to 1</b> (Verified line-by-line against commit <code>cdd32f0</code> · Companion CPU engine <code>minidi</code>)</span>'
             '<span class="downloads-btns">'
             '<a class="star-cta" href="https://github.com/cluster1900/deepinfer-reader" target="_blank" rel="noopener">⭐ Star on GitHub</a>'
             f'<a class="lang-switch-link" href="{prefix}index-zh.html">🌐 中文版</a>'
@@ -156,7 +156,7 @@ def downloads_snippet(path, lang="zh", prefix=""):
     else:
         html = (
             '<div class="downloads">'
-            '<span>📚 <b>DeepInfer 源码解读与从 0 到 1</b>（基于 commit <code>8b16149</code> 逐行核对 · 配套 CPU 教学引擎 <code>minidi</code>）</span>'
+            '<span>📚 <b>DeepInfer 源码解读与从 0 到 1</b>（基于 commit <code>cdd32f0</code> 逐行核对 · 配套 CPU 教学引擎 <code>minidi</code>）</span>'
             '<span class="downloads-btns">'
             '<a class="star-cta" href="https://github.com/cluster1900/deepinfer-reader" target="_blank" rel="noopener">⭐ Star 我的 GitHub</a>'
             f'<a class="lang-switch-link" href="{prefix}index.html">🌐 English Edition</a>'
@@ -219,7 +219,7 @@ def reader_ui_snippet(path, lang="zh", prefix=""):
   <div class="reader-brand">
     <button class="reader-btn" id="tocToggleBtn" title="{toc_tip}">{toc_btn}</button>
     <span>{title}</span>
-    <span class="reader-brand-badge">commit 8b16149</span>
+    <span class="reader-brand-badge">commit cdd32f0</span>
   </div>
   <div class="reader-actions">
     <button class="reader-btn active" id="modeChapterBtn" title="{ch_tip}">{ch_btn}</button>

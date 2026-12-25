@@ -1,12 +1,12 @@
 # 第 12 章　手写调度器与抢占（`Scheduler`）：双指针、块缩容与队头死锁
 
-这一章我们打开 `minidi/scheduler.py`（共 206 行），把第 3 章读过的 DeepInfer C++ 调度器核心逻辑——**Prefill/Decode 步严格分离、FCFS 分块 Prefill、LCFS 双指针 Decode 抢占、草稿被拒后的尾块缩容回收、以及两阶段账本提交**——一行不落地用 Python 写出来，并剖析我们在测试“抢占后重算（Recompute）”时踩到的第二个真实死锁。
+这一章我们打开 `minidi/scheduler.py`（共 205 行），把第 3 章读过的 DeepInfer C++ 调度器核心逻辑——**Prefill/Decode 步严格分离、FCFS 分块 Prefill、LCFS 双指针 Decode 抢占、草稿被拒后的尾块缩容回收、以及两阶段账本提交**——一行不落地用 Python 写出来，并剖析我们在测试“抢占后重算（Recompute）”时踩到的第二个真实死锁。
 
 ---
 
 ## 12.1 步型切换：为什么每一步只做一种事？
 
-在 `Scheduler.schedule()`（`minidi/scheduler.py` L71–L84）中，我们复刻了 DeepInfer `NORMAL` 引擎的单卡步型切换规则：
+在 `Scheduler.schedule()`（`minidi/scheduler.py` L70–L83）中，我们复刻了 DeepInfer `NORMAL` 引擎的单卡步型切换规则：
 
 ```python
 def schedule(self) -> SchedulerOutputs:
@@ -32,7 +32,7 @@ def schedule(self) -> SchedulerOutputs:
 
 ## 12.2 `_schedule_prefill`：严格先来先服务与分块规则
 
-在 `_schedule_prefill`（`minidi/scheduler.py` L86–L125）中，我们从 `self.waiting` 队头开始逐个检查请求。为了和 `scheduler.hpp`（L351–L554）保持 100% 行为一致，这里有五条铁律：
+在 `_schedule_prefill`（`minidi/scheduler.py` L85–L124）中，我们从 `self.waiting` 队头开始逐个检查请求。为了和 `scheduler.hpp`（L396–L598）保持 100% 行为一致，这里有五条铁律：
 
 1. **已取消或超长请求直接摘除，不挡道**：如果队头请求已经结束，或者总长超过了 `prompt_limit`，或者 `bm.can_allocate` 返回 `AllocStatus.NEVER`（永远放不下），则将其标记为 `FINISHED_IGNORED` 并弹出放入 `out.ignored`，继续看下一个请求。
 2. **遇到暂时缺块（`LATER`）立刻 `break`**：如果队头请求需要的块目前不够（返回 `AllocStatus.LATER`），循环当场终止，**绝不跳过它去挑后面能放下的小请求**，严格保证先来先服务（FCFS）。
@@ -44,7 +44,7 @@ def schedule(self) -> SchedulerOutputs:
 
 ## 12.3 `_schedule_decode`：双指针抢占与多余尾块回收
 
-进入 `_schedule_decode`（`minidi/scheduler.py` L127–L153）后，我们先释放上一轮已结束请求的物理块，然后用 18 行代码实现第 3 章讲过的 **LCFS 排入 + 最长输出优先抢占 + 尾块动态伸缩**：
+进入 `_schedule_decode`（`minidi/scheduler.py` L126–L152）后，我们先释放上一轮已结束请求的物理块，然后用 18 行代码实现第 3 章讲过的 **LCFS 排入 + 最长输出优先抢占 + 尾块动态伸缩**：
 
 ```python
 running = sorted(self.running, key=lambda s: s.output_len(), reverse=True)
@@ -58,7 +58,7 @@ while l < r and len(out.scheduled) < self.max_num_seqs:
     if need <= self.bm.num_free():
         if need > 0:
             seq.block_table += self.bm.allocate(need) # 分支 1：扩容追加新块
-        elif need < 0:                                # 分支 2：草稿被拒后回收多余尾块（对应 L821-L825）
+        elif need < 0:                                # 分支 2：草稿被拒后回收多余尾块（对应 L863–L875）
             self.bm.free_blocks(seq.block_table[need:])
             del seq.block_table[need:]
         out.scheduled.append(seq)
@@ -78,7 +78,7 @@ while l < r and len(out.scheduled) < self.max_num_seqs:
 在实现了 `_preempt` 之后，我们在离线重算模式（`stop_preempted_request = False`）下跑随机压力测试，遇到了开发 `minidi` 过程中的第二个死锁。这个死锁非常经典，值得所有写推理调度器的人警惕！
 
 ### 死锁是怎么发生的？
-最初，我们完全照搬 `scheduler.hpp` L784 的写法，在 `_preempt` 里把被抢占重算的请求直接塞回 `waiting` 队列的最前面（`self.waiting.appendleft(seq)`）。结果在某次测试中出现了以下四步连环套：
+最初，我们完全照搬 `scheduler.hpp` L831 的写法，在 `_preempt` 里把被抢占重算的请求直接塞回 `waiting` 队列的最前面（`self.waiting.appendleft(seq)`）。结果在某次测试中出现了以下四步连环套：
 
 ```{.mermaid caption="图 12-1　“半截分块请求”与“被抢占重算请求”在 waiting 队头发生的死锁过程"}
 flowchart TB
@@ -89,7 +89,7 @@ flowchart TB
 
   subgraph S34["第二阶段：队头互等死锁 vs minidi 修复方案"]
     direction LR
-    B1["死锁：_schedule_prefill 查队头 B 缺块返回 LATER 即 break；<br/>排在后面的 A 握着 10 块却永远轮不到跑完释放！"] --> B2["修复（scheduler.py L165）：重算请求排在已持块的半截请求后面，<br/>优先让持块者 A 跑完释放，彻底消除死锁！"]
+    B1["死锁：_schedule_prefill 查队头 B 缺块返回 LATER 即 break；<br/>排在后面的 A 握着 10 块却永远轮不到跑完释放！"] --> B2["修复（scheduler.py L167）：重算请求排在已持块的半截请求后面，<br/>优先让持块者 A 跑完释放，彻底消除死锁！"]
   end
 
   S12 --> S34
@@ -102,12 +102,12 @@ flowchart TB
 ### 为什么 DeepInfer 线上不会踩这个坑，而 `minidi` 怎么修？
 在 DeepInfer 的生产环境里，这个死锁天然不会发生，原因有二：
 1. 线上服务采用 **PD 分离架构**（`PROMPT` 引擎只做 prefill，`COMPLETION` 引擎只做 decode），两边压根不在同一个实例里抢块；
-2. 即使在单实例服务下，`EngineArgs.stop_preempted_request` 默认也是 **`True`**（抢占即终止，不塞回 `waiting` 重算）。
+2. 即使在单实例服务下，`SchedulerConfig` 也强制 `stop_preempted_request = True`（抢占即终止，不塞回 `waiting` 重算）。
 
-而在支持离线重算（`stop_preempted_request = False`）的 `minidi` 中，我们的修复方法既简单又彻底（`minidi/scheduler.py` L165–L171）：当把被抢占重算的请求塞回 `waiting` 队列时，**让它排在所有“已经分到了物理块、正做到一半的半截 chunk 请求”后面**：
+而在支持离线重算（`stop_preempted_request = False`）的 `minidi` 中，我们的修复方法既简单又彻底（`minidi/scheduler.py` L167–L170）：当把被抢占重算的请求塞回 `waiting` 队列时，**让它排在所有“已经分到了物理块、正做到一半的半截 chunk 请求”后面**：
 
 ```python
-# minidi/scheduler.py L165-L171 (_preempt 重算分支)
+# minidi/scheduler.py L167-L170 (_preempt 重算分支)
 i = 0
 while i < len(self.waiting) and self.waiting[i].block_table:
     i += 1
