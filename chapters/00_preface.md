@@ -5,7 +5,7 @@
 - 看论文时，PagedAttention、投机解码（Speculative Decoding）、异步调度（Zero-Overhead Scheduling）、MoE 专家并行（EP）各自都很清晰；
 - 可一旦把它们塞进**同一个生产级引擎**里，所有的边界条件就会撞在一起：CPU 在调度第 $N+1$ 步时，第 $N$ 步在 GPU 上到底接受了几个草稿 token 还不知道，KV 块怎么预留？滑动窗口注意力（SWA）只保留最近 128 个位置，投机解码万一拒绝了 4 个草稿 token，被覆盖的窗口怎么回退？多卡 DP 跑 MoE 时，有的卡想做 prefill、有的卡想做 decode，集合通信怎么对齐？
 
-DeepSeek 开源的 **DeepInfer** 正好是一份把这些问题全部摊在桌面上的实战答卷。与追求“支持几百种模型”的通用框架不同，DeepInfer 只服务一个目标——把 **DeepSeek-V4.1-Flash** 这个混合注意力 + 大规模 MoE + 内置 DFlash 投机解码的模型跑出极致吞吐。代码总量约 6 万行，其中真正的 C++/Python 引擎调度骨架只有 **1 万行左右**，非常适合从头到尾读透。
+DeepSeek 开源的 **DeepInfer** 正好是一份把这些问题全部摊在桌面上的实战答卷。与追求“支持几百种模型”的通用框架不同，DeepInfer 只服务一个目标——把 **DeepSeek-V4.1-Flash** 这个混合注意力 + 大规模 MoE + 内置 DFlash 投机解码的模型跑出极致吞吐。代码总量约 6.9 万行，其中真正的 C++/Python 引擎调度骨架约 **1.2 万行**，非常适合从头到尾读透。
 
 ---
 
@@ -50,10 +50,10 @@ flowchart TB
 
 ## 0.3 版本基准与证据约定
 
-本书解读的 DeepInfer 源码固定在官方仓库 `https://github.com/deepseek-ai/DeepInfer` 的提交 **`553741557a57df44a46fb3ab72b6aafeaf945337`**（2026-10-25，`fix: validate boolean environment variables with strict parsing (#218)`）。书中所有文件路径、函数名、行号和默认值均在此提交上逐行核对。
+本书解读的 DeepInfer 源码固定在官方仓库 `https://github.com/deepseek-ai/DeepInfer` 的提交 **`cdd32f0ce5827ccdb817745d961d27c5353ec61e`**（2026-12-16，`fix(sampler): fall back to EOS for fully masked logits`）。书中所有文件路径、函数名、行号和默认值均在此提交上逐行核对。
 
-- **行号标记**：形如 `scheduler.hpp L275` 指 `csrc/engine/scheduler.hpp` 第 275 行；省略目录前缀时按当前章节上下文补全。
-- **官方 Q&A**：仓库自带的 `doc/inference_deployment_qa.md`（书中简称“官方 Q&A”；上游在 `8b16149` 以 PDF `doc/DeepSeek V4.1 Flash 推理部署 Q&A.pdf` 首发，`774ce24` 改为英文 Markdown 并删除 PDF，同时新增 `doc/images/architecture_overview.png`、`wide_ep_decode_pareto.png`）披露了大量线上生产部署细节（如 E/P/D 分离配比、3FS 分布式 KV 存储、128 粒度落盘原因等）。凡引用自该文档的数据与事实，书中均明确标注“官方 Q&A”。
+- **行号标记**：形如 `scheduler.hpp L320` 指 `csrc/engine/scheduler.hpp` 第 320 行；省略目录前缀时按当前章节上下文补全。
+- **官方 Q&A**：仓库自带的 `doc/inference_deployment_qa.md`（书中简称“官方 Q&A”；当前为 v0.2，并已按 `fb8c0ad6` 纠正异步调度顺序）披露了大量线上生产部署细节（如 E/P/D 分离配比、3FS 分布式 KV 存储、128 粒度落盘原因等）。凡引用自该文档的数据与事实，书中均明确标注“官方 Q&A”。若 Q&A 与可执行代码不一致，正文以代码为准。
 - **实验边界**：DeepInfer 生产运行依赖 NVIDIA SM100（Blackwell）或华为昇腾 950 硬件及完整模型权重。本书对 DeepInfer 本身的分析全部基于静态源码与官方 Q&A 交叉验证；书中所有实验曲线与数据图则由第二部分的 `minidi` 引擎在 CPU 上真实运行生成。
 
 ---

@@ -1,8 +1,8 @@
 """MoE 专家并行负载均衡（EPLB）：给热门专家加副本，再把副本贪心放到各 rank。
 
 对照 DeepInfer deepinfer/model_executor/eplb/policy.py：
-- rebalance_experts_global（L73）：每轮挑一个 logical expert 复制，挑法是"复制后所有 step 的最大每副本负载之和最小"；
-- _batch_greedy_indices（L12）：副本按历史负载降序，逐个放到"放进去后 sum_step max_rank 负载最小"的未满 rank。
+- eplb_replicate（tilelang_ops/eplb_schedule.py L49；policy.py L73 由 schedule_experts 调用）：每轮挑一个 logical expert 复制，挑法是"复制后所有 step 的最大每副本负载之和最小"；
+- _batch_greedy_indices（L15）：副本按历史负载降序，逐个放到"放进去后 sum_step max_rank 负载最小"的未满 rank。
 这里用 numpy 写单层版本，指标 moe_lb = 最忙 rank 负载 / 平均负载（与官方 Q&A 的 moe_lb 定义一致）。
 """
 from __future__ import annotations

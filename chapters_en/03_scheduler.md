@@ -6,13 +6,13 @@ If an inference engine is a restaurant kitchen, the GPU is the stove, and the KV
 2. **If we are prepping raw ingredients, how much do we chop at once, and what if the cutting board runs out of space?**
 3. **If we are stir-frying and discover mid-step that the cutting board cannot fit the new garnish, which table's dish gets pulled off first (Preemption)?**
 
-DeepInfer's scheduler is implemented entirely in C++ inside `csrc/engine/scheduler.hpp` (1,329 lines). In this chapter, we follow its core entrypoint `schedule()` and thoroughly unpack the design trade-offs and source-code mechanics behind all three questions.
+DeepInfer's scheduler is implemented entirely in C++ inside `csrc/engine/scheduler.hpp` (1,431 lines). In this chapter, we follow its core entrypoint `schedule()` and thoroughly unpack the design trade-offs and source-code mechanics behind all three questions.
 
 ---
 
 ## 3.1 Three Queues: Where Do Requests Live Inside the Scheduler?
 
-Open `scheduler.hpp` L1124–L1126, and you will see that the scheduler holds three queues:
+Open `scheduler.hpp` L1218–L1220, and you will see that the scheduler holds three queues:
 
 | Queue Name | C++ Container Type | What Kind of Requests Live Here? |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ Open `scheduler.hpp` L1124–L1126, and you will see that the scheduler holds th
 While the first two queues are familiar, the third queue—`prompted`—serves as a dedicated "fast lane" for two specific scenarios:
 
 - **Online PD Disaggregation**: Once a Prefill instance (PE) finishes computing a request's prompt, it transfers the KV Cache and first token to a Decode instance (CE). The CE places the request straight into `prompted` so it can join `running` on the very next step and begin decoding.
-- **Local Prefix Cloning (`fork_seq`, L1062–L1122)**: During benchmarking or parallel sampling, you can prefill a long prompt once on a parent sequence and then call `fork_seq` to zero-copy clone dozens of child sequences. Each child sequence shares the parent's prefix KV blocks via `pin_blocks` (incrementing block reference counts by 1) and enters `prompted`; when it actually steps into decode, only the final partially filled block is duplicated (Copy-on-Write).
+- **Local Prefix Cloning (`fork_seq`, L1155–L1216)**: During benchmarking or parallel sampling, you can prefill a long prompt once on a parent sequence and then call `fork_seq` to zero-copy clone dozens of child sequences. Each child sequence shares the parent's prefix KV blocks via `pin_blocks` (incrementing block reference counts by 1) and enters `prompted`; when it actually steps into decode, only the final partially filled block is duplicated (Copy-on-Write).
 
 ---
 
@@ -31,7 +31,7 @@ While the first two queues are familiar, the third queue—`prompted`—serves a
 
 Many mainstream open-source engines (such as vLLM V1) default to "hybrid chunked-prefill batching": packing a chunk of a long prompt together with dozens of single-token decode requests into the exact same forward pass.
 
-Look at DeepInfer's `_schedule()` (`scheduler.hpp` L275–L345), however, and you will find a diametrically opposite iron rule: **every step across the entire parallel group runs either exclusively Prefill (`prompt_run = true`) or exclusively Decode (`prompt_run = false`)—never mixing the two in the same batch!**
+Look at DeepInfer's `_schedule()` (`scheduler.hpp` L320–L390), however, and you will find a diametrically opposite iron rule: **every step across the entire parallel group runs either exclusively Prefill (`prompt_run = true`) or exclusively Decode (`prompt_run = false`)—never mixing the two in the same batch!**
 
 Why does DeepInfer separate them so strictly? There are two reasons:
 
@@ -40,7 +40,7 @@ Why does DeepInfer separate them so strictly? There are two reasons:
 
 Consequently, under the `NORMAL` engine mode used for offline inference, **all DP ranks must vote via `allreduce` at fixed step intervals to jointly decide whether the next step is a collective Prefill step or a collective Decode step**:
 
-```{.mermaid caption="Figure 3-1  Multi-GPU Step-Type Decision and Two-Round Voting in NORMAL Engine Mode (scheduler.hpp L295–L344)"}
+```{.mermaid caption="Figure 3-1  Multi-GPU Step-Type Decision and Two-Round Voting in NORMAL Engine Mode (scheduler.hpp L340–L386)"}
 flowchart TB
   subgraph Check["Phase 1: Check Voting Interval and Local Prefill Willingness"]
     direction LR
@@ -57,21 +57,21 @@ flowchart TB
   Check --> Vote2
 ```
 
-Tracing Figure 3-1 reveals how carefully this voting protocol is engineered (constants defined in `deepinfer/environ.py` L181–L184):
+Tracing Figure 3-1 reveals how carefully this voting protocol is engineered (constants defined in `deepinfer/environ.py` L194–L197):
 
 - **Why have both an `ALL` point at 70 steps and an `ANY` point at 100 steps?** Active decode requests are highly sensitive to time-between-tokens (TBT). Every 70 decode steps (`DEEPINFER_PREFILL_ATTEMPT_INTERVAL = 70`), if every DP rank has new requests waiting (unanimous `want`), the whole group switches over to run prefill together. If load is skewed and only a single rank has waiting requests—failing unanimity—then at step 100 (`DEEPINFER_PREFILL_ANY_ATTEMPT_INTERVAL = 100`), the `ANY` check forces a switch, and the remaining ranks execute a dummy empty prefill step to keep collective communications aligned.
-- **Why do Prefill steps run back-to-back once started?** Whenever a prefill step executes, `schedule()` (L676–L677) resets `decode_step` to 0. On the very next step, `decode_step == 0` immediately hits `0 % 70 == 0` (`ALL` point)! As long as the waiting queues are not yet drained and KV block usage remains below the 90% watermark (`GPU_CACHE_PREFILL_WATERMARK = 0.9f`), the engine chains consecutive prefill steps to drain the backlog in one go.
-- **Why is a second voting round necessary?** Imagine an edge case: a rank sees a non-empty `waiting` queue (so it votes `want = true` in Round 1), but once inside `_schedule_prefill`, it discovers that its `running` concurrency slots are already full (`max_num_seqs` reached), so it actually schedules zero sequences. Without Round 2 confirming that at least one rank scheduled a non-empty batch, all ranks would waste an empty prefill step and reset `decode_step` to 0, causing the exact same vote and empty step to repeat on the next iteration in an infinite livelock (see comments at L328–L333).
+- **Why do Prefill steps run back-to-back once started?** Whenever a prefill step executes, `schedule()` (L728–L729) resets `decode_step` to 0. On the very next step, `decode_step == 0` immediately hits `0 % 70 == 0` (`ALL` point)! As long as the waiting queues are not yet drained and KV block usage remains below the 90% watermark (`GPU_CACHE_PREFILL_WATERMARK = 0.9f`), the engine chains consecutive prefill steps to drain the backlog in one go.
+- **Why is a second voting round necessary?** Imagine an edge case: a rank sees a non-empty `waiting` queue (so it votes `want = true` in Round 1), but once inside `_schedule_prefill`, it discovers that its `running` concurrency slots are already full (`max_num_seqs` reached), so it actually schedules zero sequences. Without Round 2 confirming that at least one rank scheduled a non-empty batch, all ranks would waste an empty prefill step and reset `decode_step` to 0, causing the exact same vote and empty step to repeat on the next iteration in an infinite livelock (see comments at L373–L377).
 
 ---
 
 ## 3.3 Prefill Scheduling: Strict FCFS and Chunk Truncation
 
-Once the vote selects a Prefill step, `_schedule_prefill` (`scheduler.hpp` L351–L554) begins pulling requests from the front of the `waiting` queue. Its guiding principle is four words: **strict FCFS (First-Come, First-Served)**—the moment the head-of-line request cannot be scheduled due to insufficient resources, the loop executes `break` immediately, **never skipping over the head of the queue to cherry-pick smaller requests behind it**, thereby completely preventing starvation of long prompts.
+Once the vote selects a Prefill step, `_schedule_prefill` (`scheduler.hpp` L396–L598) begins pulling requests from the front of the `waiting` queue. Its guiding principle is four words: **strict FCFS (First-Come, First-Served)**—the moment the head-of-line request cannot be scheduled due to insufficient resources, the loop executes `break` immediately, **never skipping over the head of the queue to cherry-pick smaller requests behind it**, thereby completely preventing starvation of long prompts.
 
 The admission and chunking workflow for the head-of-line request `seq` proceeds in four steps:
 
-```{.mermaid caption="Figure 3-2  Four-Step Admission and Chunking Flow in _schedule_prefill (scheduler.hpp L362–L550)"}
+```{.mermaid caption="Figure 3-2  Four-Step Admission and Chunking Flow in _schedule_prefill (scheduler.hpp L405–L575)"}
 flowchart TB
   subgraph Row1["Phase 1: Queue-Head Cleanup, Readiness & Capacity Check (Break Immediately on LATER for Strict FCFS)"]
     direction LR
@@ -88,41 +88,41 @@ flowchart TB
 
 Four critical engineering details stand out in this routine:
 
-1. **Chunked computation, but upfront full-length block allocation**: Even if an 8,000-token prompt is sliced into multiple chunks across several steps, when its **very first chunk** is scheduled, `acquire.allocate_seq(*seq)` (L518–L520) allocates all KV blocks and the State slot required for the entire 8,000-token prompt upfront! Subsequent chunks (chunk 2, chunk 3, etc.) allocate zero additional blocks. The benefit is decisive: **once a request begins its first chunk, it can never deadlock mid-prefill on a later chunk due to running out of memory blocks**.
-2. **Dual budget caps to bound step latency**: A prefill step caps not only the total number of new query tokens (`max_num_batched_tokens`) but also—via `prefill_max_sum_seqlen_k` (L358, L444–L449)—the cumulative attention context length $\sum \text{seqlen\_k}$ across all requests in the batch, preventing attention latency from blowing up on the final chunks of ultra-long sequences.
-3. **CP mirror alignment and multimodal token protection**: When Context Parallelism (CP) is enabled, chunk sizes are rounded down to a multiple of `2 * cp_size` (L470–L473) because DeepInfer uses head-tail symmetric Mirror CP (Chapter 7). For multimodal requests, `_adjust_chunk_size` (L235–L260) nudges the split point so it never slices through the middle of a contiguous run of `IMAGE_PAD` tokens belonging to the same image.
-4. **How do incomplete chunks resume?** If a request was chunked (`is_chunked == true`), after the step finishes `process_outputs` sees `cache.num_tokens < seq.get_len()`, resets its status to `WAITING`, and pushes it right back to the **front** of the `waiting` queue (`waiting.push_front`, L950), guaranteeing that the next prefill step immediately picks up where it left off.
+1. **Chunked computation, but upfront full-length block allocation**: Even if an 8,000-token prompt is sliced into multiple chunks across several steps, when its **very first chunk** is scheduled, `acquire.allocate_seq(*seq)` (L563–L565) allocates all KV blocks and the State slot required for the entire 8,000-token prompt upfront! Subsequent chunks (chunk 2, chunk 3, etc.) allocate zero additional blocks. The benefit is decisive: **once a request begins its first chunk, it can never deadlock mid-prefill on a later chunk due to running out of memory blocks**.
+2. **Dual budget caps to bound step latency**: A prefill step caps not only the total number of new query tokens (`max_num_batched_tokens`) but also—via `prefill_max_sum_seqlen_k` (L403, L490–L495)—the cumulative attention context length $\sum \text{seqlen\_k}$ across all requests in the batch, preventing attention latency from blowing up on the final chunks of ultra-long sequences.
+3. **CP mirror alignment and multimodal token protection**: When Context Parallelism (CP) is enabled, chunk sizes are rounded down to a multiple of `2 * cp_size` (L92, L515–L534) because DeepInfer uses head-tail symmetric Mirror CP (Chapter 7). For multimodal requests, `_adjust_chunk_size` (from L280) nudges the split point so it never slices through the middle of a contiguous run of `IMAGE_PAD` tokens belonging to the same image.
+4. **How do incomplete chunks resume?** If a request was chunked (`is_chunked == true`), after the step finishes `process_outputs` sees `cache.num_tokens < seq.get_len()`, resets its status to `WAITING`, and pushes it right back to the **front** of the `waiting` queue (`waiting.push_front`, L1112), guaranteeing that the next prefill step immediately picks up where it left off.
 
 ---
 
 ## 3.4 Decode Scheduling: Why Is It Called LCFS, and Who Gets Preempted When Blocks Run Out?
 
-When control enters `_schedule_decode` (`scheduler.hpp` L559–L660), the scheduler first removes any finished sequences from `running` and merges newly ready sequences from `prompted` into `running`.
+When control enters `_schedule_decode` (`scheduler.hpp` L603–L700), the scheduler first removes any finished sequences from `running` and merges newly ready sequences from `prompted` into `running`.
 
 Now comes the climax: every request in `running` wants to step forward (generating 1 main token plus verifying up to 5 draft tokens). Whenever a request's last KV block is full, it must request 1 new physical block from `BlockManager`. **What if the free block pool is exhausted and there are not enough blocks for everyone—whom do we protect, and whom do we preempt?**
 
-Let us look directly at the core two-pointer algorithm in `scheduler.hpp` L622–L647:
+Let us look directly at the core two-pointer algorithm in `scheduler.hpp` L666–L687:
 
 ```cpp
-// LCFS (distilled core logic from scheduler.hpp L622-L647)
-std::stable_sort(running.begin(), running.end(),
-                 [](const SequencePtr& a, const SequencePtr& b) {
-                     return a->get_output_len() > b->get_output_len();
-                 });
+// LCFS (distilled core logic from scheduler.hpp L666-L687)
+std::sort(running.begin(), running.end(),
+          [](const SequencePtr& a, const SequencePtr& b) {
+              return a->get_output_len() > b->get_output_len();
+          });
 size_t l = 0, r = running.size();
-while (l < r && scheduled.size() < max_num_seqs) {
-    SequencePtr seq = running[r - 1];                  // Pick from the right end (shortest output) first
-    while (!_can_append_slot(*seq) && r - l > 1) {
-        _preempt(running[l], ...);                     // When blocks run short, preempt from the left end (longest output)!
-        l++;
+while (l < r && scheduled.size() < max_seqs) {
+    auto& seq = running[r - 1];                       // Pick from the right end (shortest output) first
+    while (!block_manager->can_allocate_single_nolock() && r - l > 1) {
+        _preempt(running[l], ignored_seqs);            // When blocks run short, preempt from the left end (longest output)!
+        l += 1;
     }
-    if (_can_append_slot(*seq)) {
-        _append_slot(*seq, ...);
+    if (block_manager->can_allocate_single_nolock()) {
+        _append_slot(*seq);
         scheduled.push_back(seq);
     } else {
-        _preempt(seq, ...);
+        _preempt(seq, ignored_seqs);
     }
-    r--;
+    r -= 1;
 }
 ```
 
@@ -145,40 +145,38 @@ flowchart TB
 
 Anyone reading this code for the first time naturally asks two questions:
 
-### Question 1: Why does line 622 have the comment `// LCFS` (Last-Come, First-Served)?
+### Question 1: Why does line 666 have the comment `// LCFS` (Last-Come, First-Served)?
 Look at the right pointer `r - 1` in Figure 3-3: once `running` is sorted in descending order of generated token count `output_len`, which request has the smallest `output_len`? Clearly **the request that just finished prefill and entered the decode phase most recently** (e.g., `output_len = 3`)! Because the right pointer `r - 1` scans from the rightmost end toward the left to admit requests into the batch, **the request that arrived in decode last is the first to receive block allocation and scheduling**—textbook **LCFS (Last-Come, First-Served)**.
 
 ### Question 2: When blocks run short, why does left pointer `l` preempt from `running[0]` (the longest output)?
-Note that the function header has a stale comment at L556 claiming it preempts the sequence with the shortest output, but the actual code (`a->get_output_len() > b->get_output_len()` at L625 paired with `_preempt(running[l])`) and the official comment on `insufficient_system_resource` at `sequence.hpp` L56 state the true behavior explicitly:
+Note that the function header has a stale comment at L601 claiming it preempts the sequence with the shortest output, but the actual code (`a->get_output_len() > b->get_output_len()` at L668–L669 paired with `_preempt(running[l])` at L674–L677) and the official comment on `insufficient_system_resource` at `sequence.hpp` L56 state the true behavior explicitly:
 
 > "If the kvcache is about to overflow, **the task occupying the most kvcache will be forcibly terminated by us**."
 
 Why prioritize preempting (or even terminating) the longest-output request in online serving? Do the math: if you preempt a brand-new request on the right that has generated only 3 tokens, evicting it frees only a handful of blocks—you might have to kill a dozen requests and still not scrape together enough blocks for the current step. By contrast, `running[0]` on the left with `output_len = 900` is sitting on a large pile of blocks; **preempting that single heavyweight frees enough blocks to keep dozens of shorter decode requests on the right alive**, maximizing overall request completion rate and system throughput!
 
-### What happens after preemption? (`_preempt`, L766–L790)
-- **Online serving mode (`stop_preempted_request = true`)** and **all requests with Structured Output (SO)**: The sequence is immediately marked `FINISHED_PREEMPTED`, and `_free_seq` releases all of its KV blocks and State slots without recomputation (since online CE instances have no prefill pipeline, and structured-output grammar automata do not support rollback).
-- **Offline batch mode (`stop_preempted_request = false`)**: All KV blocks and State slots held by the sequence are freed, `reset_for_recompute()` resets `cache.num_tokens` to 0 (while preserving all tokens already generated inside `input.tokens`), and its status reverts to `WAITING` at the front of the `waiting` queue so the next prefill cycle recomputes the entire sequence from scratch.
+### What happens after preemption? (`_preempt`, L812–L836)
+- **Current production default (`stop_preempted_request = true`, forced on by the Python config)** and **all requests with Structured Output (SO)**: The sequence is immediately marked `FINISHED_PREEMPTED`, and `free_seq_nolock` releases all of its KV blocks and State slots without recomputation. Online CE instances have no prefill pipeline, and structured-output grammar automata do not support rollback.
+- **The recompute branch still present in C++ (`stop_preempted_request = false`)**: All KV blocks and State slots held by the sequence are freed, `reset_for_recompute()` resets `cache.num_tokens` to 0 (while preserving all tokens already generated inside `input.tokens`), and its status reverts to `WAITING` at the front of the `waiting` queue. The current `SchedulerConfig` does not allow turning this switch off; Chapter 12 still uses this path in `minidi` to teach the recomputation deadlock.
 
 ---
 
 ## 3.5 A Hidden Gem in `_append_slot`: Returning Redundant Blocks After Draft Rejection
 
-Inside `_append_slot` (`scheduler.hpp` L817–L828), which allocates blocks for each decode request during `_schedule_decode`, sits a subtle two-branch routine that is easy to overlook yet vital for speculative decoding:
+Inside `_append_slot` (`scheduler.hpp` L863–L875), which allocates blocks for each decode request during `_schedule_decode`, sits a subtle two-branch routine that is easy to overlook yet vital for speculative decoding:
 
 ```cpp
-void _append_slot(Sequence& seq, std::vector<std::pair<int, int>>& clone_blocks) {
-    const size_t num_blocks = seq.get_num_blocks();
-    auto& block_table = seq.cache.block_table;
-    if (block_table.size() < num_blocks) {
-        // Branch 1: Not enough blocks—allocate and append new blocks
-        const size_t num_new_blocks = num_blocks - block_table.size();
-        for (size_t i = 0; i < num_new_blocks; ++i)
-            block_table.push_back(block_manager.allocate());
-    } else if (block_table.size() > num_blocks) {
+void _append_slot(Sequence& seq) {
+    int num_blocks = seq.get_num_blocks();
+    if (seq.cache.block_table.size() < num_blocks) {
+        // Branch 1: Not enough blocks—allocate and append a new block
+        int last_block = seq.cache.block_table.empty() ? 0 : seq.cache.block_table.back();
+        seq.cache.block_table.emplace_back(block_manager->allocate_next_nolock(last_block));
+    } else if (seq.cache.block_table.size() > num_blocks) {
         // Branch 2: Holding more blocks than currently needed! Return redundant tail blocks
-        std::vector<int> redundant_blocks(block_table.begin() + num_blocks, block_table.end());
-        block_table.resize(num_blocks);
-        block_manager.free_blocks_nolock(redundant_blocks);
+        std::vector<int> redundant_blocks(seq.cache.block_table.begin() + num_blocks, seq.cache.block_table.end());
+        block_manager->free_blocks_nolock(redundant_blocks);
+        seq.cache.block_table.erase(seq.cache.block_table.begin() + num_blocks, seq.cache.block_table.end());
     }
 }
 ```
@@ -189,7 +187,7 @@ The culprit is **speculative decoding + variable-length verification**! Suppose 
 1. When scheduling step $N$, a sequence has 62 tokens plus 5 candidate draft tokens, requiring $62 + 5 = 67$ positions—crossing the 64-token boundary. So `_append_slot` allocates a **2nd physical block** (`block_table.size() == 2`).
 2. Step $N$ finishes verification, and all 5 draft tokens are rejected! The sequence grows by only 1 main sampled token, reaching length $63$.
 3. On step $N+1$, suppose the variable-length verification scheduler decides to verify 0 draft tokens for this request (or just 1 draft token, keeping the total requirement $\le 64$). Now `seq.get_num_blocks()` evaluates to **1 block**!
-4. At that moment, the `block_table.size() (2) > num_blocks (1)` branch fires and immediately returns the 2nd physical block—reserved for drafts on the previous step but ultimately unused—back to the free pool instead of hoarding it. We faithfully reproduce this exact reclamation branch in `minidi/scheduler.py` (L144–L146).
+4. At that moment, the `block_table.size() (2) > num_blocks (1)` branch fires and immediately returns the 2nd physical block—reserved for drafts on the previous step but ultimately unused—back to the free pool instead of hoarding it. We faithfully reproduce this exact reclamation branch in `minidi/scheduler.py` (L143–L145).
 
 ---
 

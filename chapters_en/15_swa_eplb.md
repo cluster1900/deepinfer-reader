@@ -33,11 +33,11 @@ Look at Figure 15-1:
 
 ### Complete Corroboration with DeepInfer's Source Code
 This derivation matches the real DeepInfer source code we inspected in Section 4.3 down to the exact constant:
-1. **Two places in DeepInfer that use the exact lower bound $W + \text{nextn}$**:
-   - DeepInfer's compression boundary state ring (`get_inference_compress_block_size`, `cache_engine.py` L131–L133 and `compress.py` L98) uses the exact formula `compress_ratio + DEEPINFER_MAX_BACKTRACKING_TOKENS - 1 = ratio + nextn`;
-   - The DFlash draft model's own SWA layer (`get_kv_index.py` L183) likewise uses `window_size + dflash_block_size = 128 + 5 = 133` effective window slots.
-2. **Why the main model's SWA Ring uses $W + \text{nextn} + 1 = 128 + 6 = 134$**:
-   As analyzed in Section 4.3, beyond satisfying the single-step forward and rollback lower bound (133 slots), the main model's SWA ring also supports state snapshot persistence across 128-token boundaries (`do_copy_state` & `select_state_slice`), loading strictly preceding 128 historical positions during Prefill (`make_swa_block_load_plan`), and YoCo prefill tail retention (`keep_tokens = 134`), so it directly adds the full single-step maximum length `DEEPINFER_MAX_BACKTRACKING_TOKENS = nextn + 1 = 6`.
+1. **The single-step lower bound $W + \text{nextn}$ still explains DFlash**:
+   - The DFlash draft model's own SWA layer (`get_kv_index.py` L185) uses `window_size + dflash_block_size = 128 + 5 = 133` effective window slots.
+   - The small-number experiment in `minidi` checks this single-step bound: one fewer slot overwrites the historical window.
+2. **The main-model ring uses the runtime rollback margin, not `nextn + 1`**:
+   Section 4.3 already showed that `get_runtime_backtracking_tokens(max_nextn)` is 16 when V4.1 speculation is on. The compression-state ring is therefore `ratio + 15` (`cache_engine.py` L230–L231), and the main-model SWA ring is `128 + 16 = 144` (L90–L93). The Official Q&A still prints 134 / +6; follow the code. The YoCo `keep_tokens` check uses the business rollback limit (default 0), and the README recommends 140. Do not collapse that check into the ring length.
 
 ---
 
@@ -47,7 +47,7 @@ Next, let's open `minidi/eplb.py`, which distills `deepinfer/model_executor/eplb
 
 ```{.mermaid caption="Figure 15-2  Two-stage expert load-balancing algorithm replicated in minidi/eplb.py"}
 flowchart LR
-  subgraph Stage1["Stage 1: replicate(tokens, num_physical)<br/>(corresponds to rebalance_experts_global)"]
+  subgraph Stage1["Stage 1: replicate(tokens, num_physical)<br/>(corresponds to eplb_replicate)"]
     direction TB
     R1["Input historical step load matrix tokens [T, E]<br/>Start with 1 replica per logical expert (count = 1)"] --> R2["Loop M = num_physical - E rounds:<br/>enumerate which logical expert j, if given +1 replica,<br/>minimizes Σ_t max_e (tokens[t,e] / count[e])"]
     R2 --> R3["Produce physical-to-logical map p2l [E + M]<br/>and split each logical expert's load evenly across its replicas"]
@@ -62,7 +62,7 @@ flowchart LR
   Stage1 --> Stage2
 ```
 
-Look at the core implementation in `minidi/eplb.py` L16–L52—even the tiny tie-breaking bias `+ np.arange(E) * 1e-4` matches DeepInfer's original code:
+Look at the core implementation in `minidi/eplb.py` L13–L52—even the tiny tie-breaking bias `+ np.arange(E) * 1e-4` matches DeepInfer's original code:
 
 ```python
 def replicate(tokens: np.ndarray, num_physical: int) -> np.ndarray:
@@ -87,7 +87,7 @@ In `tests/test_algorithms.py::test_eplb_improves_balance`, we test 16 Zipf-distr
 
 ## 15.3 Building Two-Round Multi-DP Step-Type Voting in 25 Lines (`minidi/vote.py`)
 
-Finally, let's look at `minidi/vote.py` (25 lines in total), which faithfully replicates the cross-DP `ALL(70)` / `ANY(100)` two-round voting protocol from `scheduler.hpp` L296–L344 (Figure 3-1 in Section 3.2):
+Finally, let's look at `minidi/vote.py` (25 lines in total), which faithfully replicates the cross-DP `ALL(70)` / `ANY(100)` two-round voting protocol from `scheduler.hpp` L340–L386 (Figure 3-1 in Section 3.2):
 
 ```python
 def decide(decode_step: int, wants: list[bool], can_schedule: list[bool],

@@ -1,10 +1,10 @@
 """引擎：schedule → forward → sample → process_outputs 的 step 循环。
 
 对照 DeepInfer：
-- LLM.generate / _run_engine：deepinfer/entrypoints/llm.py L95-L222，循环调用 step()，
+- LLM.generate / _run_engine：deepinfer/entrypoints/llm.py L170-L197，循环调用 step()，
   没有未完成请求时调用 flush_inflight_reqs() 收尾；
-- LLMEngine.step：deepinfer/engine/llm_engine.py L860；
-- Worker.execute_model_step：deepinfer/worker/worker.py L89（forward → 处理上一步 → sample → 处理本步）。
+- LLMEngine.step：deepinfer/engine/llm_engine.py L889；
+- Worker.execute_model_step：deepinfer/worker/worker.py L90（forward → 处理上一步 → sample → 处理本步）。
 本文件是同步版本（相当于 DEEPINFER_ZERO_OVERHEAD_SCHEDULING=0）；异步版见 zos.py。
 可选的投机解码（draft 模型 + 贪心验证）用 nextn>0 打开。
 """
@@ -37,7 +37,7 @@ class Engine:
         self.kv = PagedKV(num_blocks, block_size, self.model.dim)
         self.bm = BlockManager(num_blocks)
         self.scheduler = Scheduler(self.bm, **sched_kw)
-        # 对应 LLMEngine._init_cache（llm_engine.py L445-L451）：单个请求最多只能占 KV 容量的 80%。
+        # 对应 LLMEngine._init_cache（llm_engine.py L468-L474）：单个请求最多只能占 KV 容量的 80%。
         # 没有这道闸门，一个长请求的 chunked prefill 可能把使用率顶过 0.9 水位线，之后再也排不上 prefill。
         max_seq_len = int(block_size * num_blocks * 0.8)
         if self.scheduler.max_model_len > max_seq_len:

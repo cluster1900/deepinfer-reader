@@ -1,6 +1,6 @@
 """置信度驱动的变长验证（DSpark varlen verification）。
 
-逐行对照 DeepInfer csrc/engine/mtp_varlen.hpp MTPVarlen::schedule（L150 起）：
+逐行对照 DeepInfer csrc/engine/mtp_varlen.hpp MTPVarlen::schedule（L161 起）：
 1. 每个请求必验 1 个"主 token"，所以起点 total_q = num_seqs，期望 token 数 = num_seqs；
 2. 把所有 draft token 的"累乘接受率"放进一个队列，按接受率降序排；
 3. 逐个加入队列中的 token：total_q += 1，期望 += 接受率，用性能曲线估这一步耗时，

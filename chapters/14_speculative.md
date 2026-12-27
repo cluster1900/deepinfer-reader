@@ -8,9 +8,9 @@
 
 为了在 `minidi` 中模拟不同质量的草稿模型（类似 DeepInfer 的 DFlash 模块），我们在 `TinyLM` 中加入了一个可控噪声参数 `noise`。当 `noise = 0.0` 时，草稿模型与主模型完全一致（草稿命中率 100%）；当 `noise > 0` 时，草稿模型的权重叠加了高斯扰动，噪声越大，猜错的概率越高。
 
-在 Decode 步开始前，`Engine._propose(seq)`（`minidi/engine.py` L48–L51）让草稿模型往后快速猜出 `nextn` 个候选草稿 token 存入 `seq.draft_tokens`。随后在 `Engine.step()` 中，主模型把 **`[seq.tokens[-1]] + seq.draft_tokens`**（共 `q = 1 + nextn` 个 token）拼在一起，通过一次 `paged_forward` 并行算出 `q` 行 logits！
+在 Decode 步开始前，`Engine._propose(seq)`（`minidi/engine.py` L60–L70）让草稿模型往后快速猜出 `nextn` 个候选草稿 token 存入 `seq.draft_tokens`。随后在 `Engine.step()` 中，主模型把 **`[seq.tokens[-1]] + seq.draft_tokens`**（共 `q = 1 + nextn` 个 token）拼在一起，通过一次 `paged_forward` 并行算出 `q` 行 logits！
 
-拿到这 `q` 行 logits 后，主模型怎么决定接受几个草稿？看 `minidi/engine.py` L70–L80 的验证循环：
+拿到这 `q` 行 logits 后，主模型怎么决定接受几个草稿？看 `minidi/engine.py` L94–L102 的验证循环：
 
 ```python
 # rows 的形状是 [q, vocab_size]，其中 q = 1 + len(seq.draft_tokens)
@@ -61,11 +61,11 @@ flowchart TB
 
 ## 14.2 35 行实现 `MTPVarlen` 贪心变长验证，并证明其全局最优性
 
-接下来我们看 `minidi/varlen.py`（共 56 行）。它逐行复刻了第 6 章讲过的 C++ 函数 `MTPVarlen::schedule`（`csrc/engine/mtp_varlen.hpp` L150–L267）：
+接下来我们看 `minidi/varlen.py`（共 56 行）。它逐行复刻了第 6 章讲过的 C++ 函数 `MTPVarlen::schedule`（`csrc/engine/mtp_varlen.hpp` L161 起）：
 
 ```python
 def cumulative(conf: list[float]) -> list[float]:
-    """对应 scheduler.hpp L1242-L1250：将每个草稿位置的独立置信度做前缀累乘。"""
+    """对应 scheduler.hpp L1345：将每个草稿位置的独立置信度做前缀累乘。"""
     out, p = [], 1.0
     for c in conf:
         p *= c
@@ -74,7 +74,7 @@ def cumulative(conf: list[float]) -> list[float]:
 
 def schedule_varlen(acc_rates: list[list[float]], curve: list[tuple[int, float]],
                     slope_ms: float = 0.0, sampler_ms: float = 0.0):
-    """对应 mtp_varlen.hpp L150-L267：贪心寻找令 期望产出/步耗时 最大的总预算 best_bsz。"""
+    """对应 mtp_varlen.hpp L161：贪心寻找令 期望产出/步耗时 最大的总预算 best_bsz。"""
     n = len(acc_rates)
     # 将所有请求的所有候选草稿按 (累乘接受率降序, 请求下标升序) 排成一队
     queue = sorted(((r, i) for i, rs in enumerate(acc_rates) for r in rs), key=lambda x: (-x[0], x[1]))

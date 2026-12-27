@@ -2,10 +2,15 @@
 
 ## Unreleased
 
-- **源码基线从 `9bd9cf2` 更新到 `553741557a57df44a46fb3ab72b6aafeaf945337`**（2026-10-25，上游 #218），中英两版同步：
-  - `deepinfer/environ.py` 的 `_bool()` 改为严格解析：大小写不敏感，只接受 `0`/`1`/`false`/`true`（及空字符串），其他值抛 `ValueError`。第 8 章 8.2 节补充取值规则与“写错值会启动报错”提示。
-  - 该文件新增 7 行，行号引用按新版重新核对：第 3 章 L174–L177 → L181–L184，第 4 章 L132 → L139，`minidi/vote.py`（L174 → L181）、`minidi/swa.py`（L132 → L139）注释同步。
-  - 上游其他文件未变，其余行号引用不受影响。
+- **源码基线从 `553741557a57df44a46fb3ab72b6aafeaf945337` 更新到 `cdd32f0ce5827ccdb817745d961d27c5353ec61e`**（2026-12-16），中英两版同步。对照上游 7 个提交：`a679bb86`（Q&A v0.2）、`70081482`（运行时 / 依赖 / 基准）、`68f0edbe`（NPU 初始化关闭 task queue）、`fb8c0ad6`（纠正异步调度顺序）、`f894829c`（评测抽取得分）、`53934847`（ModelScope）、`cdd32f0c`（全掩码 logits 回退 EOS）。
+  - **行号与仓库地图**：全书路径、函数名、行号按新提交重核；`data/deepinfer_loc.json` 重计为 68,884 行（核心骨架 `csrc`+`engine`+`worker` 为 12,356 行）；六个 `vendor/` 子模块锁定提交全部更新。
+  - **SWA / 压缩 Ring**：运行时回退余量改为 `get_runtime_backtracking_tokens(max_nextn)`。V4.1 在 `max_nextn = 5` 且开启投机时取 16，主模型 SWA Ring = `128 + 16 = 144`，压缩 Ring = `ratio + 15`。第 4、7、8、15 章与 `minidi/swa.py` 注释已改写；并注明官方 Q&A 仍写着旧的 134 / +6。
+  - **ZOS**：Prefill 与 Decode 在开启 ZOS 时都把本步 `post_process` 延后到下一步，与下一步 `forward` 重叠。第 5 章按官方 Q&A 纠正后的顺序重写：GPU 跑 `forward(N) → sample(N)` 时，CPU 并行做 `post-process(N−1) → launch_sample(N) → schedule(N+1) → launch_forward(N+1)`。在途抢占护栏改为 `WAITING && block_table.empty()`。
+  - **抢占默认值**：离线 `LLM` 与 `SchedulerConfig` 现在都默认并强制 `stop_preempted_request=True`；Python 侧暂时关闭抢占重算。第 2、3 章已改正；`minidi` 仍保留教学用重算路径。
+  - **构建与运行**：CUDA ≥ 13.2、CANN 9.3、昇腾要求 aarch64 host；批不变 / 确定性采样不再标注“仅 NVIDIA”；模型可用 ModelScope（`DEEPINFER_USE_MODELSCOPE=1`）或 `DEEPINFER_MODEL_DIR`。
+  - **勘误**：`_schedule_decode` 注释仍写“抢占最短输出”，行号改为 L601 / L666–L677。块数汇总改为：先按各卡预算取平均，昇腾再按 1G 大页可用量取最小值后偶数对齐；`_init_cache` 注释仍写 minimum。
+  - **删改过时内容**：去掉已过时的 `9bd9cf2` DeepEP HTTPS 说明、把 YoCo 截断从已消失的 `skip_yoco_layers` / `keep_tokens = 134` 改为 compact/mask 与 README 推荐的 140、把示例脚本覆盖项改到新的 `setup_common_env()`。
+- 上一轮未发布记录（基线 `5537415`，上游 #218）：`_bool()` 严格解析；该轮行号变更已被本次重核覆盖。
 
 ## v0.2.1（2026-10-24）
 

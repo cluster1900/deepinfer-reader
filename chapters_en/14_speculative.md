@@ -8,9 +8,9 @@ In this chapter, we implement on CPU the two core speculative decoding mechanism
 
 To simulate draft models of varying quality in `minidi` (analogous to DeepInfer's DFlash module), we added a controllable `noise` parameter to `TinyLM`. When `noise = 0.0`, the draft model is identical to the main model (100% draft acceptance rate); when `noise > 0`, Gaussian perturbations are added to the draft model's weights—the larger the noise, the higher the probability of a wrong guess.
 
-Before a Decode step begins, `Engine._propose(seq)` (`minidi/engine.py` L48–L51) lets the draft model rapidly guess `nextn` candidate draft tokens and stores them in `seq.draft_tokens`. Then, in `Engine.step()`, the main model concatenates **`[seq.tokens[-1]] + seq.draft_tokens`** (`q = 1 + nextn` tokens in total) and computes `q` rows of logits in parallel via a single `paged_forward` call!
+Before a Decode step begins, `Engine._propose(seq)` (`minidi/engine.py` L60–L70) lets the draft model rapidly guess `nextn` candidate draft tokens and stores them in `seq.draft_tokens`. Then, in `Engine.step()`, the main model concatenates **`[seq.tokens[-1]] + seq.draft_tokens`** (`q = 1 + nextn` tokens in total) and computes `q` rows of logits in parallel via a single `paged_forward` call!
 
-Once the main model has those `q` rows of logits, how does it decide how many draft tokens to accept? Look at the verification loop in `minidi/engine.py` L70–L80:
+Once the main model has those `q` rows of logits, how does it decide how many draft tokens to accept? Look at the verification loop in `minidi/engine.py` L94–L102:
 
 ```python
 # rows has shape [q, vocab_size], where q = 1 + len(seq.draft_tokens)
@@ -61,11 +61,11 @@ In `tests/test_engine.py::test_speculative_decoding_is_lossless`, we run full ge
 
 ## 14.2 Implementing `MTPVarlen` Greedy Variable-Length Verification in 35 Lines and Proving Its Global Optimality
 
-Next, let's examine `minidi/varlen.py` (56 lines in total). It replicates line by line the C++ function `MTPVarlen::schedule` (`csrc/engine/mtp_varlen.hpp` L150–L267) from Chapter 6:
+Next, let's examine `minidi/varlen.py` (56 lines in total). It replicates line by line the C++ function `MTPVarlen::schedule` (`csrc/engine/mtp_varlen.hpp` from L161) from Chapter 6:
 
 ```python
 def cumulative(conf: list[float]) -> list[float]:
-    """Corresponds to scheduler.hpp L1242-L1250: compute the prefix product of independent per-position draft confidences."""
+    """Corresponds to scheduler.hpp L1345: compute the prefix product of independent per-position draft confidences."""
     out, p = [], 1.0
     for c in conf:
         p *= c
@@ -74,7 +74,7 @@ def cumulative(conf: list[float]) -> list[float]:
 
 def schedule_varlen(acc_rates: list[list[float]], curve: list[tuple[int, float]],
                     slope_ms: float = 0.0, sampler_ms: float = 0.0):
-    """Corresponds to mtp_varlen.hpp L150-L267: greedily find the total budget best_bsz that maximizes expected_tokens / step_time."""
+    """Corresponds to mtp_varlen.hpp L161: greedily find the total budget best_bsz that maximizes expected_tokens / step_time."""
     n = len(acc_rates)
     # Sort all candidate draft tokens across all requests by (cumulative acceptance rate descending, request index ascending)
     queue = sorted(((r, i) for i, rs in enumerate(acc_rates) for r in rs), key=lambda x: (-x[0], x[1]))

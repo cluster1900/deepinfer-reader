@@ -27,7 +27,7 @@ $$\text{物理块号 } b = \text{block\_table}\bigl[p \mathbin{//} \text{block\_
 
 ```python
 class PagedKV:
-    """分页 KV 池：物理块 0 保留不用（与 DeepInfer block_manager.hpp L27 一致）。"""
+    """分页 KV 池：物理块 0 保留不用（与 DeepInfer block_allocator.hpp L7 一致）。"""
     def __init__(self, num_blocks: int, block_size: int, dim: int):
         self.block_size = block_size
         self.k = np.zeros((num_blocks, block_size, dim))
@@ -95,7 +95,7 @@ def get_num_blocks(self) -> int:
 
 ## 11.4 真实踩坑录：为什么没有“80% 容量闸门”就会死锁？
 
-在第 2 章读 `LLMEngine._init_cache`（`llm_engine.py` L445–L451）时，我们看到过一段只有几行的检查：如果 `runtime_max_model_len > block_size * num_gpu_blocks * 0.8`，引擎就拒绝启动。当时你可能会想：“只要单条请求不超过 100% 的可用块数不就能跑吗？为什么要硬卡在 **80%（0.8）**？”
+在第 2 章读 `LLMEngine._init_cache`（`llm_engine.py` L468–L474）时，我们看到过一段只有几行的检查：如果 `runtime_max_model_len > block_size * num_gpu_blocks * 0.8`，引擎就拒绝启动。当时你可能会想：“只要单条请求不超过 100% 的可用块数不就能跑吗？为什么要硬卡在 **80%（0.8）**？”
 
 在最初编写 `minidi` 时，我们也没有写这道 80% 闸门。结果在跑随机压力测试时，引擎在某组参数下**彻底卡死（无限循环）**了！我们把当时的现场还原出来，你一下子就能看懂 `0.8` 容量闸门和 `0.9` 水位线之间精妙的配合：
 
@@ -111,9 +111,9 @@ flowchart TB
   Trap --> Dead
 ```
 
-看图 11-2！因为 DeepInfer 在跑分块 Prefill 的**第一个 chunk** 时，就会一次性把整条 Prompt 所需的全部物理块分配到手（`scheduler.hpp` L518–L520）；如果单条请求一口气吃掉了 95% 的块，那么第一个 chunk 刚跑完，KV 使用率就已经突破了 `PREFILL_WATERMARK = 0.9`（90% 水位线）！到了下一步，调度器一看“KV 使用率 > 0.9，禁止做 Prefill”，于是再也不去调 `_schedule_prefill()`，而那个占着 95% 显存块的半截请求还躺在 `waiting` 队头苦苦等着跑第二个 chunk，永远进不了 `running`，也永远释放不了块！
+看图 11-2！因为 DeepInfer 在跑分块 Prefill 的**第一个 chunk** 时，就会一次性把整条 Prompt 所需的全部物理块分配到手（`scheduler.hpp` L563–L565）；如果单条请求一口气吃掉了 95% 的块，那么第一个 chunk 刚跑完，KV 使用率就已经突破了 `PREFILL_WATERMARK = 0.9`（90% 水位线）！到了下一步，调度器一看“KV 使用率 > 0.9，禁止做 Prefill”，于是再也不去调 `_schedule_prefill()`，而那个占着 95% 显存块的半截请求还躺在 `waiting` 队头苦苦等着跑第二个 chunk，永远进不了 `running`，也永远释放不了块！
 
-当我们把 DeepInfer 的 80% 容量闸门（`minidi/engine.py` L43–L46）补上之后：
+当我们把 DeepInfer 的 80% 容量闸门（`minidi/engine.py` L42–L45）补上之后：
 
 ```python
 max_seq_len = int(block_size * num_blocks * 0.8)

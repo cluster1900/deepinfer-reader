@@ -4,7 +4,7 @@
 
 1. **DeepInfer 和我们熟悉的 vLLM、SGLang 到底有什么本质区别？**
 2. **DeepSeek 线上真实的推理集群长什么样，这次开源放出了哪一部分？**
-3. **6 万行源码里，哪 1 万行是决定引擎怎么转的核心骨架？**
+3. **约 6.9 万行源码里，哪 1.2 万行是决定引擎怎么转的核心骨架？**
 
 ---
 
@@ -32,18 +32,18 @@
 | **Optimized kernels, model & sampler runtime** | 集成 FlashMLA、DeepGEMM、DeepEP、DeepSelect 与自研 TileLang 算子，榨干 SM100 / 昇腾 950 算力 | 第 7 章 |
 | **Parallelism: Attention DP / balanced CP, MoE EP + EPLB** | 放弃张量并行（TP），注意力层走 DP 或镜像对称 CP，MoE 层走 EP 并用 EPLB 复制热门专家防木桶效应 | 第 7、15 章 |
 | **DSpark (DFlash) & confidence-scheduled verification** | 单步并行生成 5 个草稿 token，按马尔可夫头与置信度头动态决定每条请求本步验证几个草稿 | 第 6、14 章 |
-| **SWA bounded replay** | 滑动窗口层不存全量历史 KV，只维护定长环形缓冲区（134 槽），长序列显存封顶 | 第 4、15 章 |
+| **SWA bounded replay** | 滑动窗口层不存全量历史 KV，只维护定长环形缓冲区（V4.1 主模型 144 槽），长序列显存封顶 | 第 4、15 章 |
 | **Asynchronous scheduling (ZOS)** | CPU 提前调度第 $N+1$ 步并与 GPU 第 $N$ 步重叠执行，消除步间气泡 | 第 5、13 章 |
-| **Batch-invariant inference & Deterministic sampling** | 用固定分块归约算子与每请求独立 Gumbel 随机数，保证同一请求无论怎么凑批输出完全一致（仅 NVIDIA） | 第 8 章 |
+| **Batch-invariant inference & Deterministic sampling** | 用固定分块归约算子与每请求独立 Gumbel 随机数，保证同一请求无论怎么凑批输出完全一致 | 第 8 章 |
 | **Structured outputs** | 异步编译正则表达式 / JSON Schema / EBNF 语法自动机，解码时生成词表掩码强制合法输出 | 第 2、8 章 |
 
-目标硬件非常聚焦：仅支持 **NVIDIA SM100（Blackwell 架构）** 与 **华为昇腾 950 NPU**（`README.md` L33–L36），构建要求 Linux、GCC ≥ 13、Python 3.12，以及 CUDA 13 或 CANN 9.2。
+目标硬件非常聚焦：仅支持 **NVIDIA SM100（Blackwell 架构）** 与 **华为昇腾 950 NPU（aarch64 host）**（`README.md` L33–L36），构建要求 Linux、GCC ≥ 13、Python 3.12，以及 CUDA ≥ 13.2 或 CANN 9.3。
 
 ---
 
 ## 1.3 线上真实系统 vs 本次开源范围
 
-阅读 DeepInfer 源码时，你经常会在 `LLMEngine` 里看到一些函数体为空的钩子方法，比如 `init_pd_split()`、`do_save_kvcache()`、`send_processed_prompts()`（`deepinfer/engine/llm_engine.py` L801–L858）。为什么会有这些“空壳”？
+阅读 DeepInfer 源码时，你经常会在 `LLMEngine` 里看到一些函数体为空的钩子方法，比如 `init_pd_split()`、`do_save_kvcache()`、`send_processed_prompts()`（`deepinfer/engine/llm_engine.py` L830–L877）。为什么会有这些“空壳”？
 
 答案在 `README.md` L38–L42 和**官方 Q&A** 里：线上完整系统是一套分布式集群，而本次开源移除了与 DeepSeek 内部基础设施（如 3FS 分布式文件系统、内部 RPC 与全局网关）强耦合的三个外部组件：
 
@@ -90,7 +90,7 @@ flowchart TB
 
 DeepInfer 仓库结构清晰，分为 **C++ 引擎核心（`csrc/`）**、**Python 运行时与模型层（`deepinfer/`）**、**硬件拓扑工具（`deep_cluster/`）** 和 **外部高性能算子库（`vendor/`）** 四大块：
 
-```{.mermaid caption="图 1-2　DeepInfer 仓库目录地图（commit 5537415）"}
+```{.mermaid caption="图 1-2　DeepInfer 仓库目录地图（commit cdd32f0）"}
 flowchart LR
   subgraph Core["1. 引擎与运行时骨架"]
     csrc["csrc/engine/（C++ 调度核心）<br/>scheduler · block_manager<br/>sequence · zos · mtp_varlen"]
@@ -124,27 +124,25 @@ flowchart LR
 
 | 子模块 | 锁定提交 | 在 DeepInfer 中的角色 |
 | --- | --- | --- |
-| `FlashMLA` | `2e5429f` | 多头潜在注意力（MLA）与稀疏 Top-$k$ 注意力的高性能 CUDA kernel |
-| `DeepGEMM` / `DeepGEMM-Ascend` | `1fc9c66` / `3a35326` | FP8 / BF16 矩阵乘与 MoE 分组 GEMM（NVIDIA 与昇腾双后端） |
-| `DeepEP` / `DeepEP-Ascend` | `f6aa38f` / `3b25377` | MoE 跨卡 token 分发（dispatch）与合并（combine），兼供 CP 的 `BucketBuffer` |
-| `DeepSelect` | `bfa4507` | 稀疏注意力（DSA / NSA）中的快速 Top-$k$ 块选择算子 |
-
-> **基线更新说明（`9bd9cf2`，上游 #157）**：`vendor/DeepEP` 从 `93eb6eb` 升到 `f6aa38f`。两者之间 DeepEP 只有两个提交：`b5a33ee`（删除格式化与 lint 检查）和 `f6aa38f`（DeepJIT 子模块改用 HTTPS 地址），不涉及 dispatch / combine 算子逻辑，所以本书对 EP 通信的分析不受影响。由于 DeepEP 已经记录 HTTPS 形式的 DeepJIT URL，`scripts/build_vendor.sh` 同步删掉了 `GIT_REWRITE=(-c url."https://github.com/".insteadOf="git@github.com:")`，两处 `submodule update --init` 改为直接执行——没有 SSH key 的构建机也能拉取全部子模块。
+| `FlashMLA` | `bfba1fd` | 多头潜在注意力（MLA）与稀疏 Top-$k$ 注意力的高性能 CUDA kernel |
+| `DeepGEMM` / `DeepGEMM-Ascend` | `09e7d8e` / `fd5d22d` | FP8 / BF16 矩阵乘与 MoE 分组 GEMM（NVIDIA 与昇腾双后端） |
+| `DeepEP` / `DeepEP-Ascend` | `091d508` / `f5ea304` | MoE 跨卡 token 分发（dispatch）与合并（combine），兼供 CP 的 `BucketBuffer` |
+| `DeepSelect` | `e90f113` | 稀疏注意力（DSA / NSA）中的快速 Top-$k$ 块选择算子 |
 
 ---
 
-## 1.5 代码量分布：抓住核心的 1 万行
+## 1.5 代码量分布：抓住核心的 1.2 万行
 
-如果我们统计仓库内所有 `.py`、`.cpp`、`.hpp` 文件（不含 `vendor/` 子模块），总行数为 **60,838 行**：
+如果我们统计仓库内所有 `.py`、`.cpp`、`.hpp` 文件（不含 `vendor/` 子模块），总行数为 **68,884 行**：
 
 ![图 1-3　DeepInfer 各模块代码行数统计（数据见 data/deepinfer_loc.json，不含 vendor 子模块）](images/plots/ch01_loc.png)
 
 看图 1-3 能立刻消除阅读大型代码库的畏惧感：
 
-- 占比最大的 `layers/tilelang_ops/`（**23,331 行**，占全仓近 40%）是 TileLang 自定义算子库，因为要同时支持 NVIDIA CUDA（`cuda/`）和昇腾 Ascend（`asc/`），每个算子都写了两套硬件实现外加一层路由包装。
-- 真正决定推理引擎怎么调度的核心代码——`csrc/`（**5,909 行**）、`engine/`（**1,957 行**）和 `worker/`（**2,805 行**）——加起来只有 **10,671 行**！
+- 占比最大的 `layers/tilelang_ops/`（**26,593 行**，占全仓近 40%）是 TileLang 自定义算子库，因为要同时支持 NVIDIA CUDA（`cuda/`）和昇腾 Ascend（`asc/`），每个算子都写了两套硬件实现外加一层路由包装。
+- 真正决定推理引擎怎么调度的核心代码——`csrc/`（**7,374 行**）、`engine/`（**1,996 行**）和 `worker/`（**2,986 行**）——加起来只有 **12,356 行**！
 
-换句话说，只要读懂这 1 万行核心骨架，你就能彻底掌握 DeepInfer 的精髓。
+换句话说，只要读懂这 1.2 万行核心骨架，你就能彻底掌握 DeepInfer 的精髓。
 
 ---
 

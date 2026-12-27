@@ -51,7 +51,7 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | **阶段 1** | `model.py` (`TinyLM`) + `engine.py` | 93 + 134 行 | `models/deepseek.py` · `engine/llm_engine.py` | 第 10 章 |
 | **阶段 2** | `blocks.py` + `sequence.py` | 61 + 81 行 | `csrc/engine/block_manager.hpp` · `sequence.hpp` | 第 11 章 |
-| **阶段 3–4** | `scheduler.py` | 206 行 | `csrc/engine/scheduler.hpp`（分块、双指针抢占、缩容） | 第 12 章 |
+| **阶段 3–4** | `scheduler.py` | 205 行 | `csrc/engine/scheduler.hpp`（分块、双指针抢占、缩容） | 第 12 章 |
 | **阶段 5** | `zos.py` (`ZOSEngine`) | 105 行 | `worker/worker.py` · `csrc/engine/zos.cpp` | 第 13 章 |
 | **阶段 6** | `varlen.py` + `engine.py` (投机分支) | 56 行 | `layers/sampler.py` · `csrc/engine/mtp_varlen.hpp` | 第 14 章 |
 | **阶段 7** | `swa.py` + `eplb.py` + `vote.py` | 44 + 61 + 25 行 | `cache_engine.py` · `eplb/policy.py` · `scheduler.hpp` | 第 15 章 |

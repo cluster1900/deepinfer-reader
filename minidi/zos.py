@@ -1,9 +1,9 @@
 """异步调度（Zero-Overhead Scheduling, ZOS）。
 
 对照 DeepInfer：
-- deepinfer/worker/worker.py L89-L189 execute_model_step：1) forward 本步 2) post-process 上一步 3) sample 本步
-  4) prompt 步当场 post-process，ZOS 的 decode 步留到下一步；
-- worker.py L191 _correct_seqlens_qk 与 csrc/engine/zos.cpp prepare_zos_inputs：本步与上一步重叠的请求，
+- deepinfer/worker/worker.py L90-L197 execute_model_step：1) forward 本步 2) post-process 上一步 3) sample 本步
+  4) 生产代码开启 ZOS 时 Prefill 与 Decode 都把本步留到下一步；本教学引擎仍让 prompt 步当场落账；
+- worker.py L199 _correct_seqlens_qk 与 csrc/engine/zos.cpp prepare_zos_inputs：本步与上一步重叠的请求，
   输入 token 取自"上一步在 GPU 上采样出的结果"（remap[i] = 上一步下标），CPU 此刻还不知道它是什么；
 - sequence.hpp ScheduleState.start_inflight_step / finish_inflight_step：在途 token 计数，
   让 get_num_blocks 提前为还没回来的 token 预留块。
@@ -84,7 +84,7 @@ def simulate_timeline(n_steps: int, *, sched=2.0, launch=1.0, fwd=6.0, samp=1.0,
     """返回 (事件列表, 总时长)。事件为 (资源, 名字, 开始, 结束)，资源是 "CPU" 或 "GPU"。
 
     同步：schedule(N) → launch → GPU forward+sample → CPU 等 GPU → post(N)，GPU 在 post 和下一次 schedule 期间空闲。
-    ZOS：GPU 跑第 N 步时，CPU 依次做 schedule(N+1)、launch(N+1)、post(N-1)；只有 post 需要等第 N-1 步采样完成。
+    ZOS 示意图把 CPU 工作收成 schedule/launch/post。生产顺序见官方 Q&A：GPU 跑 forward(N)→sample(N) 时，CPU 做 post(N-1)→sample(N)→schedule(N+1)→forward(N+1)。
     """
     ev, cpu, gpu_free = [], 0.0, 0.0
     sample_done = {}

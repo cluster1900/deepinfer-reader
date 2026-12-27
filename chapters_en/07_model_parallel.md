@@ -23,54 +23,59 @@ Under this architecture, a single Decoder layer in DeepSeek-V4.1-Flash integrate
 
 ---
 
-## 7.2 YoCo (You Only Cache Once): Why Can the Second Half of Layers Skip Most of Prefill?
+## 7.2 YoCo (You Only Cache Once): Why Do the Second-Half Layers Skip Most of Prefill?
 
-While reading Chapters 2 and 4, we encountered the term `yoco` several times. What exactly is **YoCo**? Open `deepinfer/model_executor/models/deepseek.py` (L154–L245) and `v4_modules/yoco.py` (L15–L60), and its full mechanism becomes crystal clear:
+While reading Chapters 2 and 4, we encountered the term `yoco` several times. What exactly is **YoCo**? Open `deepinfer/model_executor/models/deepseek.py` (L119–L138, L218–L235) and `v4_modules/yoco.py` (L14–L21). The mechanism has three steps:
 
-Using `n_prefill_layer` (for example, layer 20) as the boundary, all Transformer layers in the model are split into two halves:
+Using `n_prefill_layer` (for example, layer 20) as the boundary, all Transformer layers are split into two halves:
 
-- **First Half (Producer Layers, `0 .. n_prefill_layer - 1`)**: Responsible for computing and producing compressed KV, index KV, and the SWA states that need to be persisted. At the end of the final Producer layer, the normalized hidden states are also saved as **`shared_hidden`**.
-- **Second Half (Consumer Layers, `n_prefill_layer .. num_layers - 1`)**: They **no longer generate any new long-range KV caches** of their own; instead, they directly read the `shared_hidden` / KV computed by the first half via cross-layer sharing, or attend only to a very short local SWA window!
+- **First Half (Producer Layers, `0 .. n_prefill_layer - 1`)**: Compute compressed KV, index KV, and the SWA states that need to be persisted.
+- **Second Half (Consumer Layers, `n_prefill_layer .. num_layers - 1`)**: They **no longer generate new long-range KV**. They read the shared hidden state / KV produced by the first half, or attend only to a local SWA window.
 
-Now follow this structure to its logical conclusion: **Since during the Prefill phase we only need the model to emit the predicted token at the very last position of the prompt (and populate the Consumer SWA window for the final 134 positions to prepare for subsequent Decode steps), do the second-half Consumer layers really need to compute representations for thousands of earlier prompt tokens?**
+During Prefill, the second half only needs representations inside the prompt's trailing window, plus the logits of the last position. Consumer compute over the earlier thousands of tokens is unused by later Decode. The current code implements this with two truncation modes, selected by `DEEPINFER_YOCO_PREFILL_TRUNCATION_MODE`:
 
-**Not at all!** Because the second-half layers do not produce long-range KV caches, and subsequent tokens in the second-half layers only ever look at a local window of the most recent `keep_tokens = 134` positions!
+- **`compact` (recommended in production)**: At `yoco_boundary_layer_idx`, the model calls `input_metadata.get_consumer_view()` (`deepseek.py` L220–L226) and shrinks the second-half row layout to the retained window. `prepare_tensor_input_v4.cpp` L249–L252 keeps the intersection of `[max(0, data_len - keep_tokens), data_len)` with the current chunk. If the whole chunk lies before that window, the chunk still keeps its **last token** as a placeholder so the batch is never empty.
+- **`mask`**: Rows are not dropped. Every token is still computed, and visibility outside the rectangle is empty (same file, L251).
 
-```{.mermaid caption="Figure 7-1  YoCo dual-stage architecture and Prefill truncation mechanism (deepseek.py L185–L220 & v4_modules/yoco.py)"}
+`keep_tokens` comes from `DEEPINFER_YOCO_PREFILL_KEEP_TOKENS`. Startup requires it to be at least `window_size + DEEPINFER_MAX_BACKTRACKING_TOKENS` (`prepare_tensor_input_v4.cpp` L379–L384). The business rollback limit defaults to 0, so the floor is 128; the README recommends **`keep_tokens = 140`** for V4.1. The Official Q&A hit-length cap still says `L − 134`; follow the current code when the two disagree.
+
+```{.mermaid caption="Figure 7-1  YoCo dual-stage architecture and Prefill truncation (deepseek.py L218–L235 & prepare_tensor_input_v4.cpp L249–L252)"}
 flowchart TB
   subgraph Producer["1. First-Half Producer Layers (Layers 0 .. n_prefill_layer - 1)"]
     direction LR
-    P1["Input full Prompt Chunk<br/>(e.g., 4096 tokens)"] --> P2["Compute SWA & compressed KV layer by layer into cache;<br/>output full-length features + shared_hidden at boundary"]
+    P1["Input full Prompt Chunk<br/>(e.g., 4096 tokens)"] --> P2["Compute SWA & compressed KV layer by layer;<br/>hand full-length features across the boundary"]
   end
 
-  subgraph Gate["2. Boundary Truncation & Second-Half Consumer Layers (Layers n_prefill_layer .. N-1)"]
+  subgraph Gate["2. Boundary Truncation & Second-Half Consumer Layers"]
     direction LR
-    G1{"Does current chunk contain<br/>the last 134 positions?"} -- "No (middle chunk)" --> G2["skip_yoco_layers = True<br/>Skip the entire second half!"]
-    G1 -- "Yes (tail window)" --> G3["Truncate to keep only the last 134 positions,<br/>run Consumer layers & lm_head to sample first token"]
+    G1{"Truncation mode?"} -- "compact" --> G2["get_consumer_view()<br/>keep only the trailing keep_tokens;<br/>a middle chunk keeps at least 1 placeholder token"]
+    G1 -- "mask" --> G3["Row count unchanged; visibility outside the window is empty"]
+    G2 --> G4["Second half runs on the shortened rows;<br/>the final chunk samples the first token via lm_head"]
+    G3 --> G4
   end
 
   Producer --> Gate
 ```
 
-Looking at Figure 7-1, this explains three critical behaviors:
-1. When running Chunked Prefill on a long 32K prompt, the first dozen chunks do not even touch the last 134 positions of the prompt. For those chunks, `skip_yoco_layers` evaluates to `True` (`deepseek.py` L195–L198), so the model returns immediately after finishing the first-half Producer layers—**not a single line of code in the second-half layers is executed, cutting layer compute in half!**
-2. When execution reaches the final chunk, only the trailing `keep_tokens = 134` tokens need to be fed into the second-half Consumer layers to fill their local SWA windows and compute the logits for the final position.
-3. This also explains why in Chapter 2 `prompt_logprobs` must be disabled whenever YoCo truncation is active—thousands of earlier prompt tokens never pass through the second-half layers or `lm_head`, so their logprobs simply do not exist!
+Looking at Figure 7-1:
+1. On a 32K prompt, earlier middle chunks in `compact` mode do not send the full history into the second half. The second half only processes the retained window; a middle chunk may shrink to a single placeholder token. The old `skip_yoco_layers` flag is gone: the second-half layers still run, but on fewer rows.
+2. The final chunk feeds the trailing `keep_tokens` positions into the Consumer layers, fills the local SWA window, and computes the logits of the last position.
+3. This is also why Chapter 2 disables `prompt_logprobs` whenever YoCo truncation is on: earlier prompt tokens have no usable second-half logits.
 
 ---
 
 ## 7.3 Parallelism Strategy: Why Drop TP in Favor of DP + CP + Wide-EP?
 
-Inspecting `ParallelConfig` (`deepinfer/config.py` L150–L180) reveals a striking architectural choice: DeepInfer **supports only Data Parallelism (DP), Context Parallelism (CP), and Expert Parallelism (EP)—with zero Tensor Parallelism (TP)**!
+Inspecting `ParallelConfig` (`deepinfer/config.py` L160–L183) reveals a striking architectural choice: DeepInfer **supports only Data Parallelism (DP), Context Parallelism (CP), and Expert Parallelism (EP)—with zero Tensor Parallelism (TP)**!
 
 Why abandon TP, the most common parallelism strategy in traditional LLM inference? Because TP requires two cross-GPU `AllReduce` collectives per layer (one for attention and one for MLP), which incurs prohibitive communication latency at small Decode batch sizes. Meanwhile, DeepSeek-V4.1-Flash's MLA shared-KV design makes the attention heads compact enough to fit comfortably on a single GPU. Consequently:
 
 - **Attention layers use DP (or symmetric Mirror CP for ultra-long contexts)**: Each GPU processes its own independent batch of requests with its own C++ scheduler and KV Cache pool, requiring zero cross-GPU communication during attention.
 - **MoE expert layers use Wide-EP (wide-scale Expert Parallelism)**: When tokens across all DP ranks enter an MoE layer, `DeepEP` dispatches them all-to-all to the GPUs hosting their selected experts, executes Grouped GEMM, and combines the results back to the originating GPUs.
 
-In `v4_modules/mlp.py` (`DeepseekMoE.forward`, L490–L610), the execution flow of a single MoE layer incorporates two aggressive communication-overlapping and kernel-fusion optimizations:
+In `v4_modules/mlp.py` (`DeepseekMoE.forward`, from L571), the execution flow of a single MoE layer incorporates two aggressive communication-overlapping and kernel-fusion optimizations:
 
-```{.mermaid caption="Figure 7-2  Two execution paths for a single DeepseekMoE layer under Expert Parallelism (EP) (v4_modules/mlp.py L490–L610)"}
+```{.mermaid caption="Figure 7-2  Two execution paths for a single DeepseekMoE layer under Expert Parallelism (EP) (v4_modules/mlp.py from L571)"}
 flowchart TB
   subgraph NormalPath["Path A: Standard Overlap Path (Overlapping Compute with DeepEP Communication)"]
     direction LR
@@ -99,9 +104,9 @@ To flatten hot spots, DeepInfer implements **EPLB (Expert Parallelism Load Balan
 
 1. **Distinguish between "logical experts" and "physical expert replicas"**:
    Suppose the model originally has $E = 16$ logical experts distributed across $R = 4$ GPUs. We allocate $M = 4$ extra redundant slots in GPU memory, bringing the total number of physical expert slots to $E + M = 20$ (so each GPU hosts $20 / 4 = 5$ physical experts).
-2. **Step 1: Allocate extra replicas to the busiest logical experts (`rebalance_experts_global`, `eplb/policy.py` L73–L140)**:
-   Record the historical token load received by each logical expert at each step over a sliding window (e.g., 100 or 1,000 steps). Run $M$ rounds of greedy selection: in each round, pick the hot logical expert for which **adding 1 more replica yields the largest reduction in the sum of per-step single-replica peak loads across the historical window**, and grant it 1 additional physical replica. When a logical expert has $c$ physical replicas, the router gate splits incoming tokens evenly into $c$ shares.
-3. **Step 2: Pack physical replicas onto GPUs (`_batch_greedy_indices`, `eplb/policy.py` L12–L70)**:
+2. **Step 1: Allocate extra replicas to the busiest logical experts (`eplb_replicate`, called from `schedule_experts` at `eplb/policy.py` L73)**:
+   Record the historical token load received by each logical expert at each step over a sliding window (e.g., 100 or 1,000 steps). Run $M$ rounds of greedy selection: in each round, pick the hot logical expert for which **adding 1 more replica yields the largest reduction in the sum of per-step single-replica peak loads across the historical window**, and grant it 1 additional physical replica. When a logical expert has $c$ physical replicas, the router gate splits incoming tokens evenly into $c$ shares. The old name `rebalance_experts_global` is no longer in the current source.
+3. **Step 2: Pack physical replicas onto GPUs (`_batch_greedy_indices`, `eplb/policy.py` from L15)**:
    We now have $E + M = 20$ physical replicas to pack into $R = 4$ bins (Ranks) of capacity 5 each. The algorithm first sorts all physical replicas by their total historical load in descending order (packing heavy boulders first, then filling gaps with small pebbles). As each replica is placed, it chooses among the non-full GPUs the one that **minimizes the sum of per-step maximum GPU loads across the historical window ($\sum_t \max_r \text{load}_{t, r}$)**!
 
 Why does EPLB's objective function minimize the "sum of per-step maximum loads $\sum_t \max_r \text{load}_{t, r}$" rather than simply balancing the "average load over the window"?
@@ -111,13 +116,13 @@ We implemented this complete two-stage greedy algorithm in `minidi/eplb.py`. Und
 
 ![Figure 7-3  EPLB load balancing comparison: with 16 logical experts across 4 GPUs, adding 4 redundant replicas and packing greedily by step-peak load reduces moe_lb (slowest rank / mean) from 1.38 to 1.07 (generated by minidi/eplb.py)](images/plots_en/ch07_eplb.png)
 
-In production deployments (according to the official Q&A), Prefill instances configure 4 redundant experts per GPU with a 100-step statistics window and rearrange weights every 1,000 steps via `eplb/shuffle.py` (using NCCL P2P or intra-node IPC shared memory), achieving a measured imbalance ratio `moe_lb` as low as **1.045–1.074**; Decode instances configure 1 redundant expert per GPU and rearrange every 10,000 steps, achieving a measured `moe_lb = 1.090`. In more detail (Official Q&A L95–L103): the prefill figure of 1.074 is for EP4DP4 and 1.045 for EP2DP2; the redundant-expert count is rounded up so that the total expert count is a multiple of `ep_size`; decode uses a 1,000-step statistics window, and at EP64 one redundant expert per GPU rounds up to 7 experts per GPU (excluding the shared expert). The Official Q&A also notes that Wide-EP substantially reduces per-step memory traffic in the MoE expert part, and plots EP8 vs. EP64 decode throughput in `doc/images/wide_ep_decode_pareto.png` (L55–L59).
+In production deployments (according to the official Q&A), Prefill instances configure 4 redundant experts per GPU with a 100-step statistics window and rearrange weights every 1,000 steps via `eplb/shuffle.py` (using NCCL P2P or intra-node IPC shared memory), achieving a measured imbalance ratio `moe_lb` as low as **1.045–1.074**; Decode instances configure 1 redundant expert per GPU and rearrange every 10,000 steps, achieving a measured `moe_lb = 1.090`. In more detail (Official Q&A L123–L131): the prefill figure of 1.074 is for EP4DP4 and 1.045 for EP2DP2; the redundant-expert count is rounded up so that the total expert count is a multiple of `ep_size`; decode uses a 1,000-step statistics window, and at EP64 one redundant expert per GPU rounds up to 7 experts per GPU (excluding the shared expert). The Official Q&A also notes that Wide-EP substantially reduces per-step memory traffic in the MoE expert part, and plots EP8 vs. EP64 decode throughput in `doc/images/wide_ep_decode_pareto.png` (L59–L63).
 
 ---
 
 ## 7.5 Chapter Summary
 
 - **Four-Layer Model Decoupling**: Parameter containers align with HuggingFace weight names, runtime adapters handle hardware layout rearrangement and forward execution, and stateless tensor ops and topology builders each fulfill a focused role.
-- **YoCo Dual-Stage Architecture**: Splits layers at `n_prefill_layer` into Producer and Consumer stages; during Prefill, middle chunks that do not touch the tail window skip the entire second half of layers, while the final chunk is truncated so only the last 134 tokens enter the second half.
+- **YoCo Dual-Stage Architecture**: Splits layers at `n_prefill_layer` into Producer and Consumer stages. In `compact` mode the boundary shrinks the second half to the trailing `keep_tokens` rows (the README recommends 140; a middle chunk keeps at least one placeholder token). In `mask` mode rows stay, and visibility outside the window is cleared.
 - **TP-Free Parallelism Philosophy**: Attention layers run DP / Mirror CP, while MoE layers run Wide-EP—overlapping communication with compute by capping the SM count of shared experts, or fusing the entire MoE layer into a single Mega MoE kernel within an NVLink domain.
 - **EPLB Expert Load Balancing**: Greedily replicates hot logical experts and packs physical replicas out of phase based on historical step-peak loads, periodically hot-migrating expert weights online to eliminate the straggler effect in cross-GPU MoE communication.
