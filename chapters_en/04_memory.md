@@ -91,7 +91,7 @@ Let us first lay out the formulas from the source code (`deepinfer/environ.py` L
 
 1. The environment variable `DEEPINFER_MAX_BACKTRACKING_TOKENS` is a business rollback limit and defaults to `0`. The ring sizes use the runtime helper:
    $$\text{runtime\_backtracking} = \max(\text{DEEPINFER\_MAX\_BACKTRACKING\_TOKENS},\ 3 \times \text{max\_nextn} + 1)$$
-   With speculation enabled and `max_nextn = 5`, this value is $3 \times 5 + 1 = 16$. The source comment says the engine reserves rollback history for two target rounds and one draft round.
+   With speculation enabled and `max_nextn = 5`, this value is $3 \times 5 + 1 = 16$. When speculative decoding is off (`DEEPINFER_USE_NEXTN_DECODE == 0`), that allowance is 1 (`environ.py` L234). The source comment says the engine reserves rollback history for two target rounds and one draft round.
 2. **Compression State Ring size** (`cache_engine.py` L230–L231):
    $$\text{compress\_ring\_size} = \text{compress\_ratio} + \text{runtime\_backtracking} - 1 = \text{ratio} + 15$$
 3. **Main-model SWA Ring size** (`get_inference_swa_block_size`, `cache_engine.py` L90–L93):

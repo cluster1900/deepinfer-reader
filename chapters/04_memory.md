@@ -91,7 +91,7 @@ flowchart TB
 
 1. 环境变量 `DEEPINFER_MAX_BACKTRACKING_TOKENS` 是业务回退上限，默认 `0`。真正决定 Ring 长度的是运行时函数：
    $$\text{runtime\_backtracking} = \max(\text{DEEPINFER\_MAX\_BACKTRACKING\_TOKENS},\ 3 \times \text{max\_nextn} + 1)$$
-   开启投机且 `max_nextn = 5` 时，这个值是 $3 \times 5 + 1 = 16$。源码注释写明：要为两轮目标模型前向和一轮草稿前向预留回退历史。
+   开启投机且 `max_nextn = 5` 时，这个值是 $3 \times 5 + 1 = 16$。关闭投机解码（`DEEPINFER_USE_NEXTN_DECODE == 0`）时，该配额为 1（`environ.py` L234）。源码注释写明：要为两轮目标模型前向和一轮草稿前向预留回退历史。
 2. **压缩状态 Ring 大小**（`cache_engine.py` L230–L231）：
    $$\text{compress\_ring\_size} = \text{compress\_ratio} + \text{runtime\_backtracking} - 1 = \text{ratio} + 15$$
 3. **主模型 SWA Ring 大小**（`get_inference_swa_block_size`，`cache_engine.py` L90–L93）：

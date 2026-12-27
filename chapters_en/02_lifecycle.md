@@ -71,7 +71,7 @@ flowchart LR
   Active --> Term
 ```
 
-Notice a subtle detail: although the `SequenceStatus` enum defines `SWAPPED = 2`, not a single line of code in the repository ever sets a sequence's status to `SWAPPED`—DeepInfer completely removed the slow path of swapping KV blocks out to host CPU memory. Under the current production config, a request that runs out of KV blocks is terminated. The C++ path that returns a request to `WAITING` for recomputation is still present, for tests and for teaching. Checking whether a request has finished in C++ takes just a single comparison: `status >= SequenceStatus::FINISHED_STOPPED` (L44).
+Notice a subtle detail: although the `SequenceStatus` enum defines `SWAPPED = 2`, not a single line of code in the repository ever sets a sequence's status to `SWAPPED`—DeepInfer completely removed the slow path of swapping KV blocks out to host CPU memory. Under the current production config, a request that runs out of KV blocks is terminated. The C++ path that returns a request to `WAITING` for recomputation is still present, for tests and for teaching. Checking whether a request has finished in C++ takes just a single comparison: `status >= SequenceStatus::FINISHED_STOPPED` (L43).
 
 ---
 

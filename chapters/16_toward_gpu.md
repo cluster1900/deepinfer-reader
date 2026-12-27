@@ -51,7 +51,7 @@ flowchart TB
 当你合上这本书，再次打开 DeepInfer 仓库阅读源码时，你会发现原本密密麻麻的约 6.9 万行代码已经变得脉络分明：
 
 1. **抓住两条主干文件顺藤摸瓜**：
-   控制面永远先看 `csrc/engine/scheduler.hpp`，执行面永远先看 `deepinfer/worker/worker.py` 的 `execute_model_step`。这两份文件加起来不到 1,600 行，却是连接所有子系统的总枢纽。
+   控制面永远先看 `csrc/engine/scheduler.hpp`，执行面永远先看 `deepinfer/worker/worker.py` 的 `execute_model_step`。这两份文件合计 1,735 行，却是连接所有子系统的总枢纽。
 2. **带着“不变量”去读分支**：
    每看到一处复杂的 `if/else` 或加减修正，先问自己：它是为了维护 `cache.num_tokens == get_len() - 1`？还是为了防止 ZOS 在途请求被抢占后重复记账？抑或是为了保住 SWA Ring 里那 128 个历史槽位不被投机草稿覆盖？
 3. **用 `minidi` 做你的实验沙盒**：

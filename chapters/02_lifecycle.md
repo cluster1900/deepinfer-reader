@@ -71,7 +71,7 @@ flowchart LR
   Active --> Term
 ```
 
-注意一个小细节：`SequenceStatus` 枚举里虽然定义了 `SWAPPED = 2`，但全仓没有任何代码会把状态设成 `SWAPPED`——DeepInfer 移除了把 KV 换出到 CPU 内存的慢路径。当前生产配置下，显存不足时被抢占的请求直接终止；C++ 仍保留把请求打回 `WAITING` 重算的分支，供测试或教学对照。C++ 判断请求是否结束只需一行：`status >= SequenceStatus::FINISHED_STOPPED`（L44）。
+注意一个小细节：`SequenceStatus` 枚举里虽然定义了 `SWAPPED = 2`，但全仓没有任何代码会把状态设成 `SWAPPED`——DeepInfer 移除了把 KV 换出到 CPU 内存的慢路径。当前生产配置下，显存不足时被抢占的请求直接终止；C++ 仍保留把请求打回 `WAITING` 重算的分支，供测试或教学对照。C++ 判断请求是否结束只需一行：`status >= SequenceStatus::FINISHED_STOPPED`（L43）。
 
 ---
 

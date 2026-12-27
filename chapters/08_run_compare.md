@@ -82,7 +82,7 @@ DeepInfer 的核心特性大多通过 `deepinfer/environ.py` 中声明的环境�
 2. **变长验证受同批邻居影响**：如果开启了第 6 章的 `DEEPINFER_ENABLE_MTP_VARLEN=1`，每条请求本步分到几个草稿验证名额 `seqlens_q[i]`，取决于它的置信度在**全批次所有请求**里的排名！邻居一换，`seqlens_q[i]` 就变了。
 3. **全局随机数发生器串扰**：如果整个批次共用一个全局 RNG，某条请求抽到第几个随机数取决于排在它前面的请求消费了多少个随机数。
 
-DeepInfer 用一套三合一机制彻底锁死了这三个污染源（上游 `README.md` 的 Batch-invariant / Deterministic sampling 小节）。另外，若 Prefill 采样时 logits 被全部掩成 `-1`，`target_sampling.py` L588 会把该位置回退成 EOS，避免采样器交出非法 token id。
+DeepInfer 用一套三合一机制彻底锁死了这三个污染源（上游 `README.md` 的 Batch-invariant / Deterministic sampling 小节）。另外，若 Prefill 采样遇到整行 logits 都被掩成 `-inf` 的空行，`fused_sample.py` 用 `torch.isneginf(row_max)` 判定后，采样结果会先记为哨兵 token id `-1`，随后 `target_sampling.py` L588 把这个 `-1` 回退成 EOS，避免采样器交出非法 token id。
 
 ```{.mermaid caption="图 8-1　DeepInfer 实现跨批次严格可复现（Deterministic & Batch-Invariant）的三项条件"}
 flowchart LR

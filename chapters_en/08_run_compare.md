@@ -82,7 +82,7 @@ Why does standard GPU inference fail to guarantee this? Because of three "source
 2. **Variable-length verification depends on co-batched neighbors**: If `DEEPINFER_ENABLE_MTP_VARLEN=1` (Chapter 6) is enabled, how many draft verification slots `seqlens_q[i]` a request receives in a given step depends on how its confidence ranks against **all other requests in the batch**! Change its neighbors, and `seqlens_q[i]` changes.
 3. **Global random number generator cross-talk**: If an entire batch shares a single global RNG state, which random number a request draws depends on how many random numbers were consumed by requests ordered ahead of it.
 
-DeepInfer locks down all three contamination sources with a three-part mechanism (the Batch-invariant and Deterministic sampling notes in the upstream `README.md`). Separately, if Prefill sampling sees logits that are entirely masked to `-1`, `target_sampling.py` L588 falls that position back to EOS so the sampler never emits an illegal token id.
+DeepInfer locks down all three contamination sources with a three-part mechanism (the Batch-invariant and Deterministic sampling notes in the upstream `README.md`). Separately, if a Prefill sampling row has every logit masked to `-inf`, `fused_sample.py` detects the empty row with `torch.isneginf(row_max)` and first records the sampled token id as the sentinel `-1`; `target_sampling.py` L588 then replaces that `-1` with EOS, so the sampler never emits an illegal token id.
 
 ```{.mermaid caption="Figure 8-1  Three conditions required for strict cross-batch reproducibility (Deterministic & Batch-Invariant) in DeepInfer"}
 flowchart LR

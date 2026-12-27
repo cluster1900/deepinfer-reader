@@ -100,7 +100,7 @@ sequenceDiagram
 2. 紧接着第 $N+1$ 步一上来先跑 `schedule(N+1)`。很不巧，这一步物理块不够用了，双指针抢占算法正好把请求 A 给抢占了！`_preempt(A)` 调用了 `A.reset_for_recompute()`，当场把 `A.inflight` 重置成了 `0`，把 A 的物理块全退了，状态改回 `Status.WAITING` 塞回了等待队列。
 3. 随后到了第 $N+1$ 步的阶段 2，`_post_process(prev)` 拿着第 $N$ 步的旧名单 `out.scheduled`（里面还有请求 A！）来结账了：
    - 如果不检查 `if s.inflight > 0:` 就闭着眼睛减 1，`A.inflight` 就会从 `0` 变成 `-1`！
-   - 如果 `process_outputs` 不检查 `if seq.status == Status.WAITING and not seq.block_table: continue`，就会把第 $N$ 步算出来的那个已经作废的 token 硬塞进正在 `waiting` 里等重算的请求 A 肚子里，还会把 `A.num_cached` 改成 `len - 1`（而此时 A 的块表其实是空的！），下一步当场崩溃！
+   - 如果 `process_outputs` 不检查 `if not out.prompt_run and seq.status == Status.WAITING: continue`，就会把第 $N$ 步算出来的那个已经作废的 token 硬塞进正在 `waiting` 里等重算的请求 A 肚子里，还会把 `A.num_cached` 改成 `len - 1`（而此时 A 的块表其实是空的！），下一步当场崩溃！生产调度器的判据不同：`scheduler.hpp` L1013 检查的是 `WAITING && block_table.empty()`。
 
 把这两道护栏（`minidi/zos.py` L30–L31 与 `minidi/scheduler.py` L179–L180）加上之后，再回头看第 5 章读过的 `csrc/engine/scheduler.hpp` L1013：
 

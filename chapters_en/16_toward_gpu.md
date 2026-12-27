@@ -51,7 +51,7 @@ Once you complete the first four milestones, you will have in your hands a moder
 When you close this book and open the DeepInfer repository again, you will find that those roughly 69,000 lines of once-daunting code now form a crystal-clear map:
 
 1. **Follow the two trunk files first**:
-   For the control plane, always start from `csrc/engine/scheduler.hpp`; for the execution plane, always start from `execute_model_step` in `deepinfer/worker/worker.py`. Together, these two files total fewer than 1,600 lines, yet they serve as the central hub connecting every subsystem.
+   For the control plane, always start from `csrc/engine/scheduler.hpp`; for the execution plane, always start from `execute_model_step` in `deepinfer/worker/worker.py`. Together, these two files total 1,735 lines, yet they serve as the central hub connecting every subsystem.
 2. **Read branches through the lens of invariants**:
    Whenever you encounter a subtle `if/else` branch or a `+1 / -1` offset adjustment, ask yourself first: Is this maintaining the invariant `cache.num_tokens == get_len() - 1`? Is it preventing double-accounting when an in-flight ZOS sequence gets preempted? Or is it protecting the 128 historical slots in the SWA ring buffer from being overwritten by speculative draft tokens?
 3. **Use `minidi` as your experimental sandbox**:

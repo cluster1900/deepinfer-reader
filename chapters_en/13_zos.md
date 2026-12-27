@@ -100,7 +100,7 @@ Look at steps 4 and 5 in Figure 13-1:
 2. Step $N+1$ begins by immediately running `schedule(N+1)`. Unluckily, physical blocks run short on this step, and the two-pointer preemption algorithm picks Request A for preemption! `_preempt(A)` calls `A.reset_for_recompute()`, which immediately resets `A.inflight` to `0`, frees all of A's physical blocks, sets its status back to `Status.WAITING`, and pushes it back into the waiting queue.
 3. Next, in Stage 2 of step $N+1$, `_post_process(prev)` arrives to settle the ledger using step $N$'s old schedule list `out.scheduled` (which still contains Request A!):
    - If we blindly decrement by 1 without checking `if s.inflight > 0:`, `A.inflight` drops from `0` to `-1`!
-   - If `process_outputs` does not check `if seq.status == Status.WAITING and not seq.block_table: continue`, it will force-feed the now-invalid token from step $N$ into Request A (which is sitting in `waiting` awaiting recomputation) and set `A.num_cached` to `len - 1` (even though A's block table is now completely empty!), crashing on the very next step!
+   - If `process_outputs` does not check `if not out.prompt_run and seq.status == Status.WAITING: continue`, it will force-feed the now-invalid token from step $N$ into Request A (which is sitting in `waiting` awaiting recomputation) and set `A.num_cached` to `len - 1` (even though A's block table is now completely empty!), crashing on the very next step! The production scheduler uses a different predicate: `scheduler.hpp` L1013 checks `WAITING && block_table.empty()`.
 
 After adding those two guardrails (`minidi/zos.py` L30–L31 and `minidi/scheduler.py` L179–L180), look back at `csrc/engine/scheduler.hpp` L1013 from Chapter 5:
 
